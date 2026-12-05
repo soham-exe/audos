@@ -197,7 +197,17 @@ fn all_categories(year: i32) -> Vec<(&'static str, String)> {
 /// Fetch a batch of categories by index range.
 /// `start` and `end` are inclusive-exclusive (like Rust slices).
 #[tauri::command]
-pub async fn fetch_home_feed(start: usize, end: usize) -> Result<Vec<CategoryFeed>, String> {
+pub async fn fetch_home_feed(app: tauri::AppHandle, start: usize, end: usize) -> Result<Vec<CategoryFeed>, String> {
+    // ── SETTINGS GATE ──
+    // If the user disabled the home feed in settings, return immediately
+    // without making any network requests to YouTube.
+    if let Ok(s) = crate::settings::get_settings(app.clone()) {
+        if !s.home_enabled {
+            println!("[home_feed] Skipping fetch — disabled in settings");
+            return Ok(Vec::new());
+        }
+    }
+
     let year = Local::now().year();
     let all = all_categories(year);
 

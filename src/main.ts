@@ -644,6 +644,7 @@ const timeTotal = document.querySelector('.playback-bar .time-total') as HTMLEle
 // Core State
 // ==========================================
 const audio = new Audio();
+audio.preload = 'auto';       // buffer aggressively — this is a music player
 let currentTracks: Track[] = [];
 let displayedTracks: Track[] = [];
 
@@ -682,6 +683,112 @@ const STREAM_ERROR_THRESHOLD = 2;      // 2 strikes → treat as network outage
 // Set true when the current track's playback was interrupted (network,
 // error, offline). `ended` should NOT auto-advance in that case.
 let currentTrackInterrupted = false;
+
+// ── Per-track stream retry state ────────────────────────────
+// When a stream fails and no alternative is found, we retry the SAME
+// track with exponential backoff instead of skipping to the next one.
+let streamRetryAttempts = 0;
+let streamRetryTimer: ReturnType<typeof setTimeout> | null = null;
+// Keyed by *user intent* (title+artist), not yt_id — alt-swaps mutate
+// the URL but should count against the same retry budget.
+let streamRetryIntentKey: string | null = null;
+const MAX_STREAM_RETRIES = 5;
+// Start at 2s so the proxy has a moment to refresh its CDN URL after a 403.
+const STREAM_RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
+
+function streamIntentKey(track: Track): string {
+    const title = (track.title ?? '').trim();
+    const artist = (track.artist_name ?? '').trim();
+    return title || artist ? `${title}|${artist}` : track.file_path_or_url;
+}
+
+function cancelStreamRetry() {
+    if (streamRetryTimer) {
+        clearTimeout(streamRetryTimer);
+        streamRetryTimer = null;
+    }
+}
+
+/// Show a single, self-replacing toast so retry attempts don't stack.
+function showRetryToast(message: string, duration = 2800) {
+    document.getElementById('retry-toast')?.remove();
+    const container = getToastContainer();
+    const toast = document.createElement('div');
+    toast.id = 'retry-toast';
+    toast.className = 'toast toast--info';
+    toast.textContent = message;
+    container.appendChild(toast);
+    requestAnimationFrame(() => {
+        requestAnimationFrame(() => toast.classList.add('toast--visible'));
+    });
+    setTimeout(() => {
+        toast.classList.remove('toast--visible');
+        setTimeout(() => toast.remove(), 300);
+    }, duration);
+}
+
+/// Schedule a retry of the SAME track. Does not touch the queue.
+function scheduleStreamRetry(track: Track, reason: string) {
+    // If a retry is already pending, don't queue a second one. The error
+    // listener can fire twice (original + alt) and would double-count.
+    if (streamRetryTimer !== null) {
+        console.log(`[play] retry already pending — ignoring "${reason}"`);
+        return;
+    }
+
+    const key = streamIntentKey(track);
+    if (streamRetryIntentKey !== key) {
+        streamRetryIntentKey = key;
+        streamRetryAttempts = 0;
+    }
+
+    streamRetryAttempts++;
+
+    if (streamRetryAttempts > MAX_STREAM_RETRIES) {
+        console.warn(`[play] giving up on "${track.title}" after ${MAX_STREAM_RETRIES} retries`);
+        showRetryToast(`Couldn't play "${track.title}". Try another track.`, 5000);
+        streamRetryAttempts = 0;
+        streamRetryIntentKey = null;
+        return;
+    }
+
+    const delay = STREAM_RETRY_DELAYS_MS[streamRetryAttempts - 1];
+    console.log(
+        `[play] ${reason} — retrying "${track.title}" in ${delay}ms ` +
+        `(${streamRetryAttempts}/${MAX_STREAM_RETRIES})`
+    );
+
+    showRetryToast(
+        `Stream interrupted — retrying in ${Math.round(delay / 1000)}s ` +
+        `(${streamRetryAttempts}/${MAX_STREAM_RETRIES})`
+    );
+
+    streamRetryTimer = setTimeout(() => {
+        streamRetryTimer = null;
+
+        // Bail if the *intent* changed under us during the wait.
+        // Using intent key (not URL) means alt-swaps don't cancel a
+        // legitimate retry.
+        if (!currentTrack || streamIntentKey(currentTrack) !== key) {
+            console.log('[play] intent changed during retry wait — cancelling');
+            streamRetryAttempts = 0;
+            streamRetryIntentKey = null;
+            return;
+        }
+        if (!isOnline) {
+            console.log('[play] offline during retry wait — deferring to connectivity resume');
+            return;
+        }
+        // Note: NOT bailing on __audosRateLimited — retrying is how we
+        // recover from a transient 403. The backoff schedule caps the rate.
+
+        console.log(
+            `[play] retry attempt ${streamRetryAttempts}/${MAX_STREAM_RETRIES} ` +
+            `for "${track.title}"`
+        );
+        playTrack(currentTrack, { isRetry: true });
+    }, delay);
+}
 
 // Global rate-limit flag — set when we detect a 429 from the proxy.
 // Prevents background prefetch / aggressive fetches until things cool down.
@@ -2185,8 +2292,34 @@ searchInput.addEventListener('input', (e) => {
 // ==========================================
 // Playback
 // ==========================================
-async function playTrack(track: Track) {
+
+// Track the most recently attached error listener so we can detach it
+// when a new src is loaded. Without this, a stale `{ once: true }`
+// listener fires on the NEXT track's failure and triggers a ghost retry.
+let activeAudioErrorListener: (() => void) | null = null;
+
+function detachAudioErrorListener() {
+    if (activeAudioErrorListener) {
+        audio.removeEventListener('error', activeAudioErrorListener);
+        activeAudioErrorListener = null;
+    }
+}
+
+async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
     if (!track) return;
+
+    // A user-initiated play (or a fresh auto-advance) resets retry state.
+    // A scheduled retry must NOT reset it, otherwise the counter never climbs.
+    if (!opts?.isRetry) {
+        cancelStreamRetry();
+        streamRetryAttempts = 0;
+        streamRetryIntentKey = streamIntentKey(track);
+    }
+
+    // Kill any listener left over from a previous attempt before we
+    // mutate `audio.src`. This is what fixes "song starts playing, then
+    // retries anyway".
+    detachAudioErrorListener();
 
     currentTrack = track;
 
@@ -2248,9 +2381,15 @@ async function playTrack(track: Track) {
         }
 
         audio.src = `http://127.0.0.1:${proxyPort}/stream?yt_id=${track.file_path_or_url}`;
-        if (downloadMode === 'auto') triggerDownload(track);
+        // Force the fetch to start immediately in every webview.
+        audio.load();
+        // Auto-download runs in the background — never block playback on it.
+        if (downloadMode === 'auto') {
+            setTimeout(() => triggerDownload(track), 0);
+        }
     } else {
         audio.src = convertFileSrc(track.file_path_or_url);
+        audio.load();
     }
 
     // The audio element now holds this track
@@ -2262,8 +2401,15 @@ async function playTrack(track: Track) {
         consecutiveStreamErrors = 0;
     };
     audio.addEventListener('canplay', onCanPlay, { once: true });
-    audio.addEventListener('error', async () => {
+    const errorHandler = async () => {
         albumArtEl.classList.remove('loading');
+
+        // Stale-listener guard: if playback is already healthy when this
+        // fires, it's a leftover from a previous src — ignore it.
+        if (isPlaying && audio.readyState >= 2 && !audio.error) {
+            console.log('[play] stale error listener fired — ignoring');
+            return;
+        }
 
         // Local files have no network — any "error" here is a decode
         // problem, not a connectivity problem. Log and bail.
@@ -2352,14 +2498,8 @@ async function playTrack(track: Track) {
             });
 
             if (!alt) {
-                console.warn('[play] no alternative found, skipping');
-                // Guard against runaway skipping: only auto-advance if
-                // we're not in a failure cascade.
-                if (consecutiveStreamErrors < STREAM_ERROR_THRESHOLD) {
-                    setTimeout(() => goNextTrack(true), 300);
-                } else {
-                    console.warn('[play] suppressing auto-skip during failure cascade');
-                }
+                console.warn('[play] no alternative found — scheduling retry');
+                scheduleStreamRetry(track, 'no alternative');
                 return;
             }
 
@@ -2382,26 +2522,49 @@ async function playTrack(track: Track) {
             } else if (contextIndex >= 0 && contextQueue[contextIndex] === track) {
                 contextQueue[contextIndex] = altTrack;
             }
+            // Preserve the user's intent so retries key off the same thing
+            if (!altTrack.title && track.title) altTrack.title = track.title;
+            if (!altTrack.artist_name && track.artist_name) altTrack.artist_name = track.artist_name;
             currentTrack = altTrack;
             audioLoadedTrack = altTrack;
 
+            // Detach the consumed original listener before rebinding
+            detachAudioErrorListener();
+
             audio.src = `http://127.0.0.1:${proxyPort}/stream?yt_id=${alt.id}`;
-            audio.play().catch(e => console.error('[play] alt playback failed:', e));
+
+            const altErrorHandler = () => {
+                if (isPlaying && audio.readyState >= 2 && !audio.error) {
+                    console.log('[play] stale alt error listener fired — ignoring');
+                    return;
+                }
+                scheduleStreamRetry(altTrack, 'alt stream failed');
+            };
+            activeAudioErrorListener = altErrorHandler;
+            audio.addEventListener('error', altErrorHandler, { once: true });
+
+            audio.play().catch(e => {
+                // AbortError from a superseding play() is harmless.
+                if (e?.name !== 'AbortError') {
+                    console.error('[play] alt playback failed:', e);
+                }
+            });
         } catch (e) {
             console.error('[play] alternative search failed:', e);
-            if (consecutiveStreamErrors < STREAM_ERROR_THRESHOLD) {
-                setTimeout(() => goNextTrack(true), 300);
-            } else {
-                console.warn('[play] suppressing auto-skip during failure cascade');
-            }
+            scheduleStreamRetry(track, 'alternative search failed');
         }
-    }, { once: true });
+    };
+
+    activeAudioErrorListener = errorHandler;
+    audio.addEventListener('error', errorHandler, { once: true });
 
     audio.play().catch(e => console.error("Playback error:", e));
 
     // Reset failure counter as soon as audio actually starts flowing
     audio.addEventListener('playing', () => {
         consecutiveStreamErrors = 0;
+        streamRetryAttempts = 0;
+        streamRetryIntentKey = null;
     }, { once: true });
     // ── Prefetch the next track's stream URL in the background ──
     if (proxyPort && !window.__audosRateLimited) {
@@ -2409,16 +2572,22 @@ async function playTrack(track: Track) {
             ?? (contextIndex + 1 < contextQueue.length ? contextQueue[contextIndex + 1] : null);
 
         if (nextTrack && nextTrack.source_type === 'youtube_stream') {
-            setTimeout(() => {
-                // Bail if the queue changed under us
-                const stillNext = userQueue[0] ?? (contextIndex + 1 < contextQueue.length ? contextQueue[contextIndex + 1] : null);
+            // Fire as soon as the CURRENT track is playing — not on a timer.
+            // The 1-byte range warms the proxy's URL cache.
+            const prefetchOnce = () => {
+                const stillNext = userQueue[0]
+                    ?? (contextIndex + 1 < contextQueue.length ? contextQueue[contextIndex + 1] : null);
                 if (stillNext?.id !== nextTrack.id) return;
                 if (window.__audosRateLimited) return;
 
-                fetch(`http://127.0.0.1:${proxyPort}/stream?yt_id=${nextTrack.file_path_or_url}`, {
-                    headers: { 'Range': 'bytes=0-1023' }
-                }).catch(() => {});
-            }, 4000);
+                fetch(
+                    `http://127.0.0.1:${proxyPort}/stream?yt_id=${nextTrack.file_path_or_url}`,
+                    { headers: { 'Range': 'bytes=0-0' }, cache: 'no-store' }
+                ).catch(() => {});
+            };
+
+            if (audio.readyState >= 2) prefetchOnce();
+            else audio.addEventListener('playing', prefetchOnce, { once: true });
         }
     }
     isPlaying = true;
@@ -2483,6 +2652,21 @@ async function playTrack(track: Track) {
     updateLikeButton(track);
     refreshQueuePanel();
     maybeExtendQueue();
+
+    // ── Auto-refresh lyrics if the modal is open ──
+    // If the user has the lyrics open and the song auto-advances, the
+    // old lyrics would stay on screen. We close and instantly reopen them.
+    if (document.getElementById('lyrics-modal-overlay')) {
+        document.getElementById('lyrics-modal-overlay')?.remove();
+        if (activeLyricsAnimation) {
+            cancelAnimationFrame(activeLyricsAnimation);
+            activeLyricsAnimation = null;
+        }
+        // Small delay to ensure the new track info is set in `currentTrack`
+        setTimeout(() => {
+            lyricsBtn?.click();
+        }, 50);
+    }
 
     // Wire vinyl mode (idempotent — only attaches once)
     if (!albumArtEl.dataset.vinylWired) {
@@ -2569,16 +2753,29 @@ async function maybeExtendQueue() {
 
 function togglePlay() {
     const playIcon = document.getElementById('play-icon') as HTMLImageElement;
-    if (audio.src) {
-        if (isPlaying) {
-            audio.pause();
-            if (playIcon) playIcon.src = '/icons/play.svg';
+    if (!audio.src) return;
+
+    if (isPlaying) {
+        audio.pause();
+        cancelStreamRetry();               // user paused — don't auto-retry
+        if (playIcon) playIcon.src = '/icons/play.svg';
+    } else {
+        // If the element is in an error state, `audio.play()` alone won't
+        // recover it — we need to reset the source. playTrack handles that.
+        if (audio.error && currentTrack) {
+            playTrack(currentTrack);
         } else {
-            audio.play();
-            if (playIcon) playIcon.src = '/icons/pause.svg';
+            audio.play().catch(e => {
+                // AbortError just means a superseding load superseded this
+                // play() call — not a real failure.
+                if (e?.name !== 'AbortError') {
+                    console.error('[play] resume failed:', e);
+                }
+            });
         }
-        isPlaying = !isPlaying;
+        if (playIcon) playIcon.src = '/icons/pause.svg';
     }
+    isPlaying = !isPlaying;
 }
 
 playBtn.addEventListener('click', togglePlay);
@@ -3750,10 +3947,33 @@ libraryTabs.forEach(tab => {
 // ==========================================
 function setupKeybindings() {
     document.addEventListener('keydown', (e) => {
-        const isSearchFocused = document.activeElement === searchInput;
+        const target = e.target as HTMLElement;
         
-        // If an input is focused, let the browser handle keystrokes normally
-        if (isSearchFocused) return;
+        // ── TYPING GUARD ──
+        // If the user is typing in ANY input, textarea, or contenteditable
+        // (like the search bar, rename modal, or lyrics report box),
+        // ignore all global shortcuts so the spacebar types a space.
+        if (
+            target.tagName === 'INPUT' || 
+            target.tagName === 'TEXTAREA' || 
+            target.isContentEditable ||
+            target.closest('input, textarea, [contenteditable="true"]')
+        ) {
+            return;
+        }
+
+        // Escape: Close any open modals/overlays globally
+        if (e.key === 'Escape') {
+            const openModals = document.querySelectorAll('.modal-overlay, .lyrics-fullscreen-overlay');
+            if (openModals.length > 0) {
+                openModals.forEach(m => m.remove());
+                if (typeof activeLyricsAnimation !== 'undefined' && activeLyricsAnimation) {
+                    cancelAnimationFrame(activeLyricsAnimation);
+                    (window as any).activeLyricsAnimation = null;
+                }
+            }
+            return;
+        }
 
         // Spacebar: Handled locally by vinyl mode, but global here
         if (e.code === 'Space') {
@@ -3857,6 +4077,49 @@ interface LyricsData {
 
 let activeLyricsAnimation: number | null = null;
 
+// Suppresses the karaoke highlight right after a click-to-seek so the
+// smooth-scroll animation doesn't try to animate 40 lines in one frame.
+let suppressHighlightUntil = 0;
+
+// ── Karaoke helpers ──
+
+/// Binary-search the active line index for a given time. Much faster
+/// than the linear scan on long lyrics (100+ lines) — matters at 60 fps.
+function findActiveLyricIndex(lines: SyncedLine[], timeMs: number): number {
+    let lo = 0, hi = lines.length - 1, best = -1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (lines[mid].time_ms <= timeMs) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best;
+}
+
+/// Seek the audio element to a lyric line, keeping play/pause state intact
+/// and suppressing the normal karaoke highlight for the tick so the
+/// scrub feels instant instead of animating 40 lines in one frame.
+function seekToLyricLine(timeMs: number) {
+    const targetSec = Math.max(0, timeMs / 1000);
+    try {
+        audio.currentTime = targetSec;
+    } catch (e) {
+        console.warn('[lyrics] seek failed:', e);
+        return;
+    }
+    // If paused, start playback — clicking a line is an intent to hear it.
+    if (audio.paused) {
+        audio.play().catch(err => {
+            if (err?.name !== 'AbortError') {
+                console.warn('[lyrics] play-after-seek failed:', err);
+            }
+        });
+    }
+}
+
 const lyricsBtn = document.getElementById('btn-lyrics') as HTMLButtonElement;
 
 if (lyricsBtn) {
@@ -3904,13 +4167,23 @@ if (lyricsBtn) {
             };
             document.addEventListener('keydown', escHandler);
             
-            // ── CHECK FOR EMPTY LYRICS ──
-            const hasSynced = data.synced && data.synced.length > 0;
-            
-            // Check if the plain text is empty OR just says "Instrumental"
+            // If the synced array has items, but ALL of them are just metadata
+            // (like "作词 : Name"), we should treat it as empty.
+            const meaningfulSynced = data.synced ? data.synced.filter(l => {
+                const t = l.text.trim().toLowerCase();
+                return t.length > 0 
+                    && !t.includes('作词') 
+                    && !t.includes('作曲') 
+                    && !t.includes('编曲') 
+                    && !t.includes('制作人')
+                    && t !== 'instrumental' 
+                    && t !== '[instrumental]';
+            }) : [];
+            const hasSynced = meaningfulSynced.length > 0;
+
             const lowerPlain = (data.plain || '').toLowerCase().trim();
             const isJustInstrumental = lowerPlain === 'instrumental' || lowerPlain === '[instrumental]';
-            const hasPlain = lowerPlain.length > 0 && !isJustInstrumental;
+            const hasPlain = lowerPlain.length > 5 && !isJustInstrumental;
             
             if (!hasSynced && !hasPlain) {
                 // Render a nice "No lyrics" state instead of a blank screen
@@ -3929,19 +4202,54 @@ if (lyricsBtn) {
                             <circle cx="6" cy="18" r="3"></circle>
                             <circle cx="18" cy="16" r="3"></circle>
                         </svg>
-                        <p>No lyrics available for this song.</p>
+                        <p style="font-size: 18px; font-weight: 500;">No lyrics available for this song.</p>
+                        <button class="modal-btn modal-btn--primary" id="no-lyrics-report-btn" style="margin-top: 8px;">
+                            Report missing lyrics
+                        </button>
                     </div>
                 `;
                 document.body.appendChild(overlay);
+
+                overlay.querySelector('#no-lyrics-report-btn')?.addEventListener('click', async () => {
+                    const btn = overlay.querySelector('#no-lyrics-report-btn') as HTMLButtonElement;
+                    
+                    // Anti-spam check
+                    const reportedKey = `reported_${currentTrack?.title ?? ''}_${currentTrack?.artist_name ?? ''}`.toLowerCase().replace(/\s+/g, '_');
+                    if (localStorage.getItem(reportedKey) === 'true') {
+                        showToast('You have already reported this track.', 'info', 4000);
+                        return;
+                    }
+
+                    btn.disabled = true;
+                    btn.textContent = 'Reporting…';
+                    try {
+                        await invoke('report_missing_lyrics', {
+                            title: currentTrack?.title ?? '',
+                            artist: currentTrack?.artist_name ?? '',
+                        });
+                        
+                        localStorage.setItem(reportedKey, 'true');
+                        
+                        btn.textContent = 'Reported!';
+                        showToast('Thanks — lyrics will be added automatically', 'success', 4000);
+                        setTimeout(() => overlay.remove(), 1200);
+                    } catch (err) {
+                        btn.disabled = false;
+                        btn.textContent = 'Report missing lyrics';
+                        showToast(`Report failed: ${err}`, 'error', 4000);
+                    }
+                });
             }
             // If we have synced lyrics, render the karaoke view
             else if (hasSynced) {
                 // Capture the array locally so TypeScript knows it won't be null inside the loop
                 const syncedLines = data.synced!;
-                
+
                 let linesHtml = '';
                 syncedLines.forEach((line, index) => {
-                    linesHtml += `<div class="lyrics-line" data-index="${index}" data-time="${line.time_ms}">${escapeHtml(line.text)}</div>`;
+                    const text = escapeHtml(line.text);
+                    // Clickable — each line carries its own seek time
+                    linesHtml += `<div class="lyrics-line" data-index="${index}" data-time="${line.time_ms}" role="button" tabindex="0">${text}</div>`;
                 });
 
                 overlay.innerHTML = `
@@ -3950,8 +4258,21 @@ if (lyricsBtn) {
                         <div class="lyrics-track-info">
                             <h2>${escapeHtml(currentTrack.title || '')}</h2>
                             <p>${escapeHtml(currentTrack.artist_name || '')}</p>
+                            <p class="lyrics-source-label">Lyrics from ${escapeHtml(data.source || 'Unknown')}</p>
                         </div>
-                        <button class="lyrics-close-btn close-lyrics">✕</button>
+                        <div class="lyrics-header-actions">
+                            <button class="lyrics-report-btn" title="Report a problem with these lyrics">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+                                     stroke="currentColor" stroke-width="2"
+                                     stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M12 9v4"></path>
+                                    <path d="M12 17h.01"></path>
+                                    <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                                </svg>
+                                <span>Report</span>
+                            </button>
+                            <button class="lyrics-close-btn close-lyrics">✕</button>
+                        </div>
                     </div>
                     <div class="lyrics-fullscreen-content" id="lyrics-scroll-container">
                         ${linesHtml}
@@ -3965,46 +4286,113 @@ if (lyricsBtn) {
                     scrollContainer.querySelectorAll<HTMLElement>('.lyrics-line')
                 );
 
-                // Karaoke Sync Loop
-                let lastActiveIndex = -1;
-                
-                const syncLyrics = () => {
-                    if (!document.body.contains(overlay)) return; // Stop if closed
-                    
-                    const currentTimeMs = audio.currentTime * 1000;
-                    let activeIndex = -1;
-
-                    // Find the current line
-                    for (let i = 0; i < syncedLines.length; i++) {
-                        if (currentTimeMs >= syncedLines[i].time_ms) {
-                            activeIndex = i;
-                        } else {
-                            break;
+                // ── Click-to-seek ──
+                // Any line is a scrub target. Suppress the karaoke highlight
+                // for the next tick so the scroll doesn't animate 40 lines
+                // in a single frame.
+                lineElements.forEach(el => {
+                    const seek = () => {
+                        const t = Number(el.dataset.time ?? '0');
+                        suppressHighlightUntil = performance.now() + 250;
+                        seekToLyricLine(t);
+                    };
+                    el.addEventListener('click', seek);
+                    el.addEventListener('keydown', (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            seek();
                         }
+                    });
+                });
+
+                // ── Karaoke loop ──
+                // rAF at 60 fps only reads audio.currentTime and updates the
+                // highlight when the line changes; the smooth-scroll runs
+                // once per change on its own rAF tick. That keeps DOM work
+                // near zero per frame while scrolling at full frame rate.
+                let lastActiveIndex = -1;
+                let scrollScheduled = false;
+                let closed = false;
+
+                const syncLyrics = () => {
+                    if (closed || !document.body.contains(overlay)) {
+                        activeLyricsAnimation = null;
+                        return;
                     }
 
-                    // Only update the DOM if the active line actually changed
-                    if (activeIndex !== lastActiveIndex) {
-                        lastActiveIndex = activeIndex;
+                    const now = performance.now();
+                    const currentTimeMs = audio.currentTime * 1000;
 
-                        lineElements.forEach((el, i) => {
-                            if (i === activeIndex) {
-                                el.classList.add('active');
-                                
-                                // Smoothly scroll the active line to the center
-                                const offset = el.offsetTop - (scrollContainer.clientHeight / 2) + (el.clientHeight / 2);
-                                scrollContainer.scrollTo({ top: offset, behavior: 'smooth' });
-                            } else {
-                                el.classList.remove('active');
+                    if (now >= suppressHighlightUntil) {
+                        const activeIndex = findActiveLyricIndex(syncedLines, currentTimeMs);
+
+                        if (activeIndex !== lastActiveIndex) {
+                            // Skip the very first paint if it would be -1
+                            // (before the first line) — just clear actives.
+                            if (lastActiveIndex >= 0 && lineElements[lastActiveIndex]) {
+                                lineElements[lastActiveIndex].classList.remove('active');
                             }
-                        });
+                            if (activeIndex >= 0 && lineElements[activeIndex]) {
+                                lineElements[activeIndex].classList.add('active');
+
+                                if (!scrollScheduled) {
+                                    scrollScheduled = true;
+                                    requestAnimationFrame(() => {
+                                        scrollScheduled = false;
+                                        if (closed) return;
+                                        const el = lineElements[activeIndex];
+                                        if (!el) return;
+                                        const offset = el.offsetTop
+                                            - (scrollContainer.clientHeight / 2)
+                                            + (el.clientHeight / 2);
+                                        scrollContainer.scrollTo({
+                                            top: offset,
+                                            behavior: 'smooth',
+                                        });
+                                    });
+                                }
+                            }
+                            lastActiveIndex = activeIndex;
+                        }
                     }
 
                     activeLyricsAnimation = requestAnimationFrame(syncLyrics);
                 };
 
-                // Start loop
-                syncLyrics();
+                // First paint immediately, then start the rAF loop
+                {
+                    const currentTimeMs = audio.currentTime * 1000;
+                    const idx = findActiveLyricIndex(syncedLines, currentTimeMs);
+                    if (idx >= 0) {
+                        lineElements[idx]?.classList.add('active');
+                        lastActiveIndex = idx;
+                        // Jump to the active line without animation on open
+                        requestAnimationFrame(() => {
+                            if (closed) return;
+                            const el = lineElements[idx];
+                            if (!el) return;
+                            const offset = el.offsetTop
+                                - (scrollContainer.clientHeight / 2)
+                                + (el.clientHeight / 2);
+                            scrollContainer.scrollTo({ top: offset, behavior: 'auto' });
+                        });
+                    }
+                }
+                activeLyricsAnimation = requestAnimationFrame(syncLyrics);
+
+                // Report button
+                overlay.querySelector('.lyrics-report-btn')?.addEventListener('click', () => {
+                    openLyricsReportDialog({
+                        title: currentTrack?.title ?? '',
+                        artist: currentTrack?.artist_name ?? '',
+                        source: data.source || 'Unknown',
+                        currentTimeMs: Math.floor(audio.currentTime * 1000),
+                    });
+                });
+
+                // Ensure the loop stops when the overlay is closed
+                const stopLoop = () => { closed = true; };
+                overlay.querySelector('.close-lyrics')?.addEventListener('click', stopLoop);
 
             } else {
                 // Fallback: Plain text (split by lines to match synced lyric sizing)
@@ -4062,6 +4450,14 @@ if (lyricsBtn) {
             
             overlay.querySelector('#report-lyrics-btn')?.addEventListener('click', async (ev) => {
                 const btn = ev.target as HTMLButtonElement;
+                
+                // Anti-spam check
+                const reportedKey = `reported_${currentTrack?.title || ''}_${currentTrack?.artist_name || ''}`.toLowerCase().replace(/\s+/g, '_');
+                if (localStorage.getItem(reportedKey) === 'true') {
+                    showToast('You have already reported this track.', 'info', 4000);
+                    return;
+                }
+
                 btn.textContent = 'Reporting...';
                 btn.disabled = true;
                 
@@ -4070,6 +4466,9 @@ if (lyricsBtn) {
                         title: currentTrack?.title || '',
                         artist: currentTrack?.artist_name || ''
                     });
+                    
+                    localStorage.setItem(reportedKey, 'true');
+                    
                     btn.textContent = 'Reported!';
                     showToast('Report sent! Lyrics will be added automatically.', 'success', 4000);
                     setTimeout(() => overlay.remove(), 1500);
@@ -4079,6 +4478,138 @@ if (lyricsBtn) {
                     btn.disabled = false;
                 }
             });
+        }
+    });
+}
+
+// ==========================================
+// Lyrics — report-issue dialog
+// ==========================================
+interface LyricsReportContext {
+    title: string;
+    artist: string;
+    source: string;
+    currentTimeMs: number;
+}
+
+function openLyricsReportDialog(ctx: LyricsReportContext) {
+    // ── ANTI-SPAM GUARD ──
+    // Users can only report the same track once.
+    const reportedKey = `reported_${ctx.title}_${ctx.artist}`.toLowerCase().replace(/\s+/g, '_');
+    if (localStorage.getItem(reportedKey) === 'true') {
+        showToast('You have already reported this track. Thanks!', 'info', 4000);
+        return;
+    }
+    // ─────────────────────
+
+    document.getElementById('lyrics-report-overlay')?.remove();
+
+    const overlay = document.createElement('div');
+    overlay.id = 'lyrics-report-overlay';
+    overlay.className = 'modal-overlay';
+
+    const issues: { id: string; label: string; hint: string }[] = [
+        { id: 'out_of_sync',     label: 'Lyrics are out of sync',   hint: 'Timing is wrong or drifts mid-song' },
+        { id: 'wrong_song',      label: 'Wrong song',               hint: 'These are lyrics for a different track' },
+        { id: 'empty_content',   label: 'Lyrics are empty',         hint: 'The interface loaded, but no lyrics are visible' },
+        { id: 'bad_formatting',  label: 'Bad formatting',           hint: 'Chunks broken across lines, timing marks visible, etc.' },
+        { id: 'other',           label: 'Something else',           hint: 'Tell us below' },
+    ];
+
+    overlay.innerHTML = `
+        <div class="modal-card lyrics-report-card">
+            <h3 class="lyrics-report-title">Report a problem</h3>
+            <p class="lyrics-report-subtitle">
+                ${escapeHtml(ctx.title)} — ${escapeHtml(ctx.artist)}<br>
+                <span class="lyrics-report-source">Source: ${escapeHtml(ctx.source)}</span>
+            </p>
+
+            <div class="lyrics-report-options">
+                ${issues.map(i => `
+                    <label class="lyrics-report-option">
+                        <input type="radio" name="lyrics-issue" value="${i.id}">
+                        <div>
+                            <strong>${i.label}</strong>
+                            <small>${i.hint}</small>
+                        </div>
+                    </label>
+                `).join('')}
+            </div>
+
+            <textarea
+                id="lyrics-report-details"
+                class="lyrics-report-textarea"
+                placeholder="Optional — extra details that would help (e.g. 'drifts after the chorus')"
+                rows="3"
+            ></textarea>
+
+            <div class="modal-btn-row" style="margin-top: 20px;">
+                <button class="modal-btn" id="lyrics-report-cancel">Cancel</button>
+                <button class="modal-btn modal-btn--primary" id="lyrics-report-send" disabled>Send report</button>
+            </div>
+        </div>
+    `;
+
+    document.body.appendChild(overlay);
+
+    const sendBtn = overlay.querySelector('#lyrics-report-send') as HTMLButtonElement;
+    const detailsInput = overlay.querySelector('#lyrics-report-details') as HTMLTextAreaElement;
+
+    overlay.querySelectorAll<HTMLInputElement>('input[name="lyrics-issue"]').forEach(radio => {
+        radio.addEventListener('change', () => {
+            sendBtn.disabled = false;
+            if (radio.value === 'other' && radio.checked) detailsInput.focus();
+        });
+    });
+
+    // Allow submitting with Enter (but Shift+Enter for a new line)
+    detailsInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            if (!sendBtn.disabled) sendBtn.click();
+        }
+    });
+
+    const close = () => overlay.remove();
+    overlay.querySelector('#lyrics-report-cancel')?.addEventListener('click', close);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+    document.addEventListener('keydown', function esc(e) {
+        if (e.key === 'Escape') { close(); document.removeEventListener('keydown', esc); }
+    });
+
+    sendBtn.addEventListener('click', async () => {
+        const selected = overlay.querySelector<HTMLInputElement>('input[name="lyrics-issue"]:checked');
+        if (!selected) return;
+
+        sendBtn.disabled = true;
+        sendBtn.textContent = 'Sending…';
+
+        try {
+            await invoke('report_lyrics_issue', {
+                title: ctx.title,
+                artist: ctx.artist,
+                issue: selected.value,
+                details: detailsInput.value.trim() || null,
+                currentTimeMs: ctx.currentTimeMs,
+                source: ctx.source,
+            });
+            
+            // Save to localStorage so they can't spam it again
+            const reportedKey = `reported_${ctx.title}_${ctx.artist}`.toLowerCase().replace(/\s+/g, '_');
+            localStorage.setItem(reportedKey, 'true');
+
+            showToast('Thanks — we\'ll fix these lyrics', 'success', 3500);
+            close();
+            // Also close the fullscreen lyrics view if it's open
+            document.getElementById('lyrics-modal-overlay')?.remove();
+            if (activeLyricsAnimation) {
+                cancelAnimationFrame(activeLyricsAnimation);
+                activeLyricsAnimation = null;
+            }
+        } catch (err) {
+            sendBtn.disabled = false;
+            sendBtn.textContent = 'Send report';
+            showToast(`Report failed: ${err}`, 'error', 4000);
         }
     });
 }

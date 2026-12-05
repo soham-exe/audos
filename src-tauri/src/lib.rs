@@ -7,6 +7,7 @@ mod yt_setup;
 mod home_feed;
 mod radio;
 mod lyrics;
+mod settings;
 
 use std::sync::Mutex;
 use tauri::Manager;
@@ -107,6 +108,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            settings::get_settings,
+            settings::update_settings,
+            settings::fetch_dev_messages,
             db::get_tracks,
             db::insert_track_cmd,
             db::delete_track_cmd,
@@ -121,6 +125,7 @@ pub fn run() {
             radio::fetch_related_tracks,
             lyrics::fetch_lyrics,
             lyrics::report_missing_lyrics,
+            lyrics::report_lyrics_issue,
             yt_bridge::find_alternative,
             get_proxy_port,
             is_yt_dlp_ready,

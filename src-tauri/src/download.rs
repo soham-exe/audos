@@ -39,6 +39,19 @@ fn classify_ytdlp_error(stderr: &str) -> String {
     }
 }
 
+/// Fallback if the user hasn't set a custom download folder in Settings.
+fn get_default_dir() -> Result<std::path::PathBuf, String> {
+    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_dir = exe_path
+        .parent()
+        .ok_or("Could not find executable directory")?;
+    
+    let lib_dir = exe_dir.join("downloaded");
+    std::fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
+    
+    Ok(lib_dir)
+}
+
 #[tauri::command]
 pub async fn download_yt_track(
     yt_id: String,
@@ -46,20 +59,25 @@ pub async fn download_yt_track(
     artist: String,
     thumbnail: String,
     duration: i64,
+    download_dir: Option<String>, // <-- Added this
     // app_handle: tauri::AppHandle,
     state: tauri::State<'_, crate::db::DbState>,
 ) -> Result<String, String> {
-    // 1. Get the path of the running .exe
-    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
-
-    // 2. Get the folder containing the .exe
-    let exe_dir = exe_path
-        .parent()
-        .ok_or("Could not find executable directory")?;
-
-    // 3. Create the "downloaded" folder inside that directory
-    let lib_dir = exe_dir.join("downloaded");
-    std::fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
+    // 1. Resolve the download directory
+    let lib_dir = if let Some(custom_dir) = download_dir {
+        if !custom_dir.trim().is_empty() {
+            let p = std::path::PathBuf::from(custom_dir.trim());
+            if !p.exists() {
+                std::fs::create_dir_all(&p)
+                    .map_err(|e| format!("Couldn't create download folder: {e}"))?;
+            }
+            p
+        } else {
+            get_default_dir()?
+        }
+    } else {
+        get_default_dir()?
+    };
 
     // 4. Create filename from song metadata (artist - title)
     let sanitized_artist = sanitize_filename(&artist);

@@ -1,7 +1,7 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant,SystemTime};
 use std::fs;
@@ -20,6 +20,16 @@ static LYRICS_CACHE: OnceLock<Mutex<HashMap<String, CachedLyrics>>> = OnceLock::
 
 fn lyrics_cache() -> &'static Mutex<HashMap<String, CachedLyrics>> {
     LYRICS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Tracks which (title|artist|duration) keys have already been re-anchored
+/// this session. `adjust_sync` shifts every timestamp by
+/// (currentTime - firstLyricTime); running it twice would compound the shift
+/// and reset the lyrics view to line 1 on every reopen.
+static SYNC_ADJUSTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn sync_adjusted() -> &'static Mutex<HashSet<String>> {
+    SYNC_ADJUSTED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 const CACHE_TTL_SECS: u64 = 3600;
@@ -129,6 +139,15 @@ fn parse_lrc(lrc: &str, strip_translations: bool) -> Vec<SyncedLine> {
     lines
 }
 
+/// Re-anchor lyric timestamps if the source's LRC is offset relative to
+/// the audio. This is a HEURISTIC — fires only under narrow, safe
+/// conditions so it can never mis-fire on a simple reopen:
+///
+///   • current position is within the first 60 s of the song,
+///   • the LRC's first line is timestamped near 0 (< 5 s),
+///   • the gap between currentTime and the first line is > 15 s.
+///
+/// In all other cases the lyrics are returned untouched.
 fn adjust_sync(mut lines: Vec<SyncedLine>, current_audio_time: i64) -> Vec<SyncedLine> {
     if lines.is_empty() || current_audio_time <= 0 {
         return lines;
@@ -141,9 +160,17 @@ fn adjust_sync(mut lines: Vec<SyncedLine>, current_audio_time: i64) -> Vec<Synce
 
     let first_lyric = &lines[first_lyric_idx];
     let diff = current_audio_time - first_lyric.time_ms;
-    
-    if diff > 4000 && current_audio_time < (first_lyric.time_ms + 30_000) {
-        println!("[lyrics] Dynamic sync adjustment: +{}ms", diff);
+
+    let near_start_of_song   = current_audio_time < 60_000;
+    let lrc_starts_near_zero = first_lyric.time_ms < 5_000;
+    let gap_is_large         = diff > 15_000;
+
+    if near_start_of_song && lrc_starts_near_zero && gap_is_large {
+        println!(
+            "[lyrics] Dynamic sync adjustment: +{}ms \
+             (first line was at {}ms, user at {}ms)",
+            diff, first_lyric.time_ms, current_audio_time
+        );
         for line in &mut lines {
             line.time_ms += diff;
         }
@@ -621,21 +648,30 @@ pub async fn fetch_lyrics(title: String, artist: String, duration: i64, current_
     // 4. Handle the final result
     match final_result {
         Some(mut data) => {
-            // Apply sync adjustment if needed
-            if let Some(ref mut synced) = data.synced {
-                if let Some(ct) = current_time {
-                    let adjusted = adjust_sync(synced.clone(), ct);
-                    *synced = adjusted;
+            // Apply sync adjustment only ONCE per track per session.
+            // `adjust_sync` shifts every timestamp by
+            // (currentTime - firstLyricTime); running it again on a reopen
+            // would compound the shift and reset the view to line 1.
+            let sync_key = format!("{}|{}|{}", base_title, artist, duration);
+            let already_adjusted = sync_adjusted().lock().unwrap().contains(&sync_key);
+
+            if !already_adjusted {
+                if let Some(ref mut synced) = data.synced {
+                    if let Some(ct) = current_time {
+                        let adjusted = adjust_sync(synced.clone(), ct);
+                        *synced = adjusted;
+                    }
                 }
+                sync_adjusted().lock().unwrap().insert(sync_key);
             }
-            
+
             // Cache successful custom DB hits under the main search key so we don't refetch it
             if data.source == "Audos DB" {
                 let main_cache_key = format!("{}|{}|{}", base_title, artist, duration);
                 let mut cache = lyrics_cache().lock().unwrap();
                 cache.insert(main_cache_key, CachedLyrics { data: data.clone(), fetched_at: Instant::now() });
             }
-            
+
             Ok(data)
         }
         None => {
@@ -646,22 +682,63 @@ pub async fn fetch_lyrics(title: String, artist: String, duration: i64, current_
 
 #[tauri::command]
 pub async fn report_missing_lyrics(title: String, artist: String) -> Result<(), String> {
-    let client = reqwest::Client::new();
-    
-    let worker_url = "https://audos-lyrics-reporter.soham-2004.workers.dev/"; 
-    
-    // Use env! to read the value injected by build.rs at compile time
-    let secret = env!("AUDOS_SECRET");
-    
-    let body = serde_json::json!({
+    post_report(&serde_json::json!({
+        "action": "missing_lyrics",
         "title": title,
-        "artist": artist
-    });
+        "artist": artist,
+        "reason": "Missing Lyrics"
+    })).await
+}
+
+/// Report a quality issue with existing lyrics. `issue` is one of:
+///   "out_of_sync" | "wrong_song" | "bad_formatting" | "other"
+/// `details` is optional free-text from the user.
+#[tauri::command]
+pub async fn report_lyrics_issue(
+    title: String,
+    artist: String,
+    issue: String,
+    details: Option<String>,
+    current_time_ms: Option<i64>,
+    source: Option<String>,
+) -> Result<(), String> {
+    
+    // Convert the frontend enum to a human-readable string
+    let reason = match issue.as_str() {
+        "out_of_sync" => "Out of Sync",
+        "wrong_song" => "Wrong Song",
+        "empty_content" => "Empty Content",
+        "bad_formatting" => "Bad Formatting",
+        _ => "Other Issue"
+    };
+
+    // Bundle the extra info into the description
+    let mut description = format!("Source: {}\nTimestamp: {}ms\n", source.unwrap_or_default(), current_time_ms.unwrap_or(0));
+    if let Some(d) = details {
+        if !d.trim().is_empty() {
+            description.push_str(&format!("User Notes: {}", d));
+        }
+    }
+
+    post_report(&serde_json::json!({
+        "action": "lyrics_issue",
+        "title": title,
+        "artist": artist,
+        "reason": reason,
+        "description": description
+    })).await
+}
+
+async fn post_report(body: &serde_json::Value) -> Result<(), String> {
+    let client = reqwest::Client::new();
+    // Rename this if you change the worker URL in the future
+    let worker_url = "https://audos-lyrics-reporter.soham-2004.workers.dev/";
+    let secret = env!("AUDOS_SECRET");
 
     let resp = client.post(worker_url)
         .header("User-Agent", "Audos-App")
         .header("X-Audos-Secret", secret)
-        .json(&body)
+        .json(body)
         .send()
         .await
         .map_err(|e| e.to_string())?;
