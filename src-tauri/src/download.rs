@@ -1,5 +1,4 @@
 use crate::yt_bridge::get_yt_dlp_path;
-use tauri::Manager;
 
 /// Sanitize a string to be a valid filename
 fn sanitize_filename(name: &str) -> String {
@@ -61,6 +60,7 @@ pub async fn download_yt_track(
     app: tauri::AppHandle,
     state: tauri::State<'_, crate::db::DbState>,
 ) -> Result<String, String> {
+    // 1. Resolve the download directory
     let lib_dir = match download_dir.filter(|s| !s.is_empty()) {
         Some(path) => {
             crate::assets::music_root(&state.conn.lock().unwrap(), &path)?;
@@ -147,7 +147,9 @@ pub async fn download_yt_track(
     if !crate::assets::contains(&root, &file_path) {
         return Err("Invalid download destination".into());
     }
-    app.asset_protocol_scope().allow_file(&file_path).map_err(|e| e.to_string())?;
+    tauri::Manager::asset_protocol_scope(&app)
+        .allow_file(&file_path)
+        .map_err(|e| e.to_string())?;
     let file_path_str = file_path.to_str().ok_or("Invalid path encoding")?.to_owned();
 
     let conn = state.conn.lock().unwrap();
