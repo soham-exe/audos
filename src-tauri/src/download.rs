@@ -80,11 +80,9 @@ pub async fn download_yt_track(
     if !root.is_dir() {
         return Err("Invalid download folder".into());
     }
-    // Keep metadata out of the output template and isolate partial files.
     let staging = tempfile::tempdir_in(&lib_dir).map_err(|e| e.to_string())?;
     let staged = staging.path().join("track.webm");
 
-    // Create filename from song metadata (artist - title)
     let sanitized_artist = sanitize_filename(&artist);
     let sanitized_title = sanitize_filename(&title);
     let filename = if !sanitized_artist.is_empty() && sanitized_artist.to_lowercase() != "unknown artist" {
@@ -139,11 +137,10 @@ pub async fn download_yt_track(
     if crate::assets::checked(&lib_dir)? != root || !crate::assets::contains(&root, &staged) {
         return Err("Download folder changed".into());
     }
-    let mut source = std::fs::File::open(&staged).map_err(|e| e.to_string())?;
-    // create_new rejects an existing destination, including a dangling link.
-    let mut dest = std::fs::File::create_new(&file_path).map_err(|e| e.to_string())?;
-    std::io::copy(&mut source, &mut dest).map_err(|e| e.to_string())?;
-    drop(dest);
+    tempfile::TempPath::try_from_path(staged)
+        .map_err(|e| e.to_string())?
+        .persist_noclobber(&file_path)
+        .map_err(|e| e.error.to_string())?;
     if !crate::assets::contains(&root, &file_path) {
         return Err("Invalid download destination".into());
     }

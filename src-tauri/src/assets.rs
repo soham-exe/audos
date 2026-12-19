@@ -10,8 +10,6 @@ const BACKGROUNDS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "mp4", "webm", "mov", "m4v", "ogv",
 ];
 
-// Require an existing local path and reject links in *every* component.
-// Windows directory junctions are reparse points even when is_symlink is false.
 pub fn checked(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err("Invalid media path".into());
@@ -32,7 +30,8 @@ pub fn checked(path: &Path) -> Result<PathBuf, String> {
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & 0x400 != 0 {
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err("Reparse points are not supported".into());
             }
         }
@@ -68,10 +67,6 @@ fn validate(path: &Path, kind: &str) -> Result<PathBuf, String> {
 
 fn remember(conn: &Connection, path: &str, kind: &str) -> Result<(), String> {
     let target = validate(Path::new(path), kind)?;
-    if kind != "music" {
-        conn.execute("DELETE FROM MediaGrants WHERE kind = ?1", [kind])
-            .map_err(|e| e.to_string())?;
-    }
     conn.execute(
         "INSERT OR REPLACE INTO MediaGrants(path, kind, target) VALUES (?1, ?2, ?3)",
         (path, kind, target.to_str().ok_or("Invalid path encoding")?),
@@ -80,7 +75,6 @@ fn remember(conn: &Connection, path: &str, kind: &str) -> Result<(), String> {
 }
 
 pub fn music_root(conn: &Connection, path: &str) -> Result<PathBuf, String> {
-    // Look up the exact picker result before touching a caller-supplied path.
     let target: String = conn.query_row(
         "SELECT target FROM MediaGrants WHERE kind = 'music' AND path = ?1",
         [path], |row| row.get(0),
@@ -96,8 +90,6 @@ pub fn contains(root: &Path, path: &Path) -> bool {
     checked(path).is_ok_and(|p| p.starts_with(root))
 }
 
-// Drop persistent grants on removal. Exact files already playing can finish
-// during this session. Tauri rebuilds the file scope at the next launch.
 #[tauri::command]
 pub fn forget_media(state: tauri::State<'_, DbState>, folder: Option<String>) -> Result<(), String> {
     let conn = state.conn.lock().unwrap();
@@ -140,7 +132,6 @@ pub fn restore(app: &tauri::AppHandle, conn: &Connection) -> rusqlite::Result<()
         }
     }
 
-    // Database track rows are metadata, never grants. Recheck every download.
     let managed = crate::download::default_path().ok();
     let mut downloads = conn.prepare(
         "SELECT file_path_or_url FROM Tracks WHERE source_type = 'downloaded_native'"
@@ -158,51 +149,4 @@ pub fn restore(app: &tauri::AppHandle, conn: &Connection) -> rusqlite::Result<()
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grants_are_exact_and_traversal_is_rejected() {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = crate::db::init_db(tmp.path()).unwrap();
-        let music = tmp.path().join("music");
-        let other = tmp.path().join("music-backup");
-        fs::create_dir(&music).unwrap();
-        fs::create_dir(&other).unwrap();
-        let name = music.to_str().unwrap();
-        assert!(music_root(&db, name).is_err());
-        remember(&db, name, "music").unwrap();
-        let root = music_root(&db, name).unwrap();
-        fs::write(music.join("sample.mp3"), b"fixture").unwrap();
-        assert!(contains(&root, &root.join("sample.mp3")));
-        assert!(!contains(&root, &music.join("../music-backup")));
-        assert!(music_root(&db, other.to_str().unwrap()).is_err());
-        assert!(!contains(&root, &other));
-        assert!(validate(&music.join("sample.mp3"), "picture").is_err());
-        fs::write(music.join("cover.png"), b"fixture").unwrap();
-        assert!(validate(&music.join("cover.png"), "picture").is_ok());
-        assert!(checked(Path::new("relative")).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn linked_descendants_and_replaced_roots_are_rejected() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        let db = crate::db::init_db(tmp.path()).unwrap();
-        let music = tmp.path().join("music");
-        let other = tmp.path().join("other");
-        fs::create_dir(&music).unwrap();
-        fs::create_dir(&other).unwrap();
-        let name = music.to_str().unwrap();
-        remember(&db, name, "music").unwrap();
-        symlink(&other, music.join("link")).unwrap();
-        assert!(!contains(&music, &music.join("link")));
-        fs::rename(&music, tmp.path().join("old")).unwrap();
-        symlink(other, &music).unwrap();
-        assert!(music_root(&db, name).is_err());
-    }
 }

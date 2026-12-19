@@ -39,6 +39,11 @@ pub fn init_db(app_dir: &std::path::Path) -> Result<Connection> {
         [],
     )?;
 
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS one_artwork_per_kind ON MediaGrants(kind) WHERE kind != 'music'",
+        [],
+    )?;
+
     // Index for fast path lookups (used by cleanup + playlist resolution)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tracks_path ON Tracks(file_path_or_url)",
@@ -153,7 +158,6 @@ pub fn insert_track_cmd(
     thumbnail: Option<String>,
     yt_id: Option<String>,
 ) -> Result<(), String> {
-    // Local rows are created only by the native scanner and downloader.
     if source_type != "youtube_stream" {
         return Err("Local tracks require a selected music folder".into());
     }
