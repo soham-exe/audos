@@ -63,6 +63,7 @@ pub async fn download_yt_track(
     // app_handle: tauri::AppHandle,
     state: tauri::State<'_, crate::db::DbState>,
 ) -> Result<String, String> {
+    crate::yt_bridge::validate_id(&yt_id)?;
     // 1. Resolve the download directory
     let lib_dir = if let Some(custom_dir) = download_dir {
         if !custom_dir.trim().is_empty() {

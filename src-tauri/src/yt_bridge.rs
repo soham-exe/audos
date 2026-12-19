@@ -172,7 +172,16 @@ pub async fn search_youtube(query: String) -> Result<Vec<YtTrack>, String> {
     Ok(results)
 }
 
+pub fn validate_id(id: &str) -> Result<(), String> {
+    if id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        Ok(())
+    } else {
+        Err("Invalid YouTube ID".into())
+    }
+}
+
 pub async fn get_stream_url(yt_id: &str) -> Result<String, String> {
+    validate_id(yt_id)?;
     let yt_exe = get_yt_dlp_path();
 
     for attempt in 1..=3 {
@@ -182,6 +191,7 @@ pub async fn get_stream_url(yt_id: &str) -> Result<String, String> {
         { cmd.creation_flags(0x08000000); }
 
         let output = cmd
+            .kill_on_drop(true)
             .arg("-g")
             .arg("-f")
             .arg("bestaudio[protocol^=http][protocol!=m3u8]/bestaudio[ext=m4a]/bestaudio")

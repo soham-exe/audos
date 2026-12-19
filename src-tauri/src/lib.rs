@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use tauri::Manager;
 
 pub struct ProxyState {
-    pub port: Mutex<Option<u16>>,
+    pub session: Mutex<Option<proxy::Session>>,
 }
 
 pub struct SetupState {
@@ -21,11 +21,12 @@ pub struct SetupState {
 }
 
 #[tauri::command]
-fn get_proxy_port(state: tauri::State<'_, ProxyState>) -> Result<u16, String> {
+fn get_proxy_session(state: tauri::State<'_, ProxyState>) -> Result<proxy::Session, String> {
     state
-        .port
+        .session
         .lock()
         .unwrap()
+        .clone()
         .ok_or_else(|| "Proxy not ready yet".into())
 }
 
@@ -75,7 +76,7 @@ pub fn run() {
             let conn = db::init_db(&app_dir).expect("db init failed");
 
             app.manage(db::DbState { conn: Mutex::new(conn) });
-            app.manage(ProxyState { port: Mutex::new(None) });
+            app.manage(ProxyState { session: Mutex::new(None) });
             app.manage(SetupState { yt_dlp_ready: Mutex::new(false) });
 
             let handle = app.handle().clone();
@@ -83,10 +84,9 @@ pub fn run() {
 
             tauri::async_runtime::spawn(async move {
                 // Start proxy
-                if let Ok(port) = proxy::start_proxy().await {
+                if let Ok(session) = proxy::start_proxy().await {
                     let state = handle.state::<ProxyState>();
-                    *state.port.lock().unwrap() = Some(port);
-                    println!("[proxy] listening on {}", port);
+                    *state.session.lock().unwrap() = Some(session);
                 }
 
                 // Download/verify yt-dlp
@@ -127,7 +127,7 @@ pub fn run() {
             lyrics::report_missing_lyrics,
             lyrics::report_lyrics_issue,
             yt_bridge::find_alternative,
-            get_proxy_port,
+            get_proxy_session,
             is_yt_dlp_ready,
         ])
         .run(tauri::generate_context!())

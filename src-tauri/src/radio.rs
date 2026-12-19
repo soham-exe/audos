@@ -11,6 +11,7 @@ use std::os::windows::process::CommandExt;
 /// when it runs out.
 #[tauri::command]
 pub async fn fetch_related_tracks(yt_id: String) -> Result<Vec<YtTrack>, String> {
+    crate::yt_bridge::validate_id(&yt_id)?;
     // YouTube's mix playlist is `RD<videoId>` — this is what you get
     // when you click "Start radio" on a video.
     let mix_url = format!(

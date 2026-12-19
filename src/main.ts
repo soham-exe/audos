@@ -1,3 +1,4 @@
+import { streamUrl, type ProxySession } from './stream.ts';
 import './styles.css';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { open, confirm as tauriConfirm, message as tauriMessage } from '@tauri-apps/plugin-dialog';
@@ -484,8 +485,8 @@ function applyOnlineState(online: boolean, options?: { force?: boolean }) {
                 console.log(`[net] resuming "${track.title}" at ${resumePosition}s`);
 
                 // Rebuild the source URL (the old one is dead after the error)
-                if (track.source_type === 'youtube_stream' && proxyPort) {
-                    audio.src = `http://127.0.0.1:${proxyPort}/stream?yt_id=${track.file_path_or_url}`;
+                if (track.source_type === 'youtube_stream' && proxySession) {
+                    audio.src = streamUrl(proxySession, track.file_path_or_url);
                 } else if (track.source_type !== 'youtube_stream') {
                     // Local file — just reload it
                     audio.src = convertFileSrc(track.file_path_or_url);
@@ -666,7 +667,7 @@ let originalContextQueue: Track[] = [];
 let shuffleMode: 0 | 1 = 0;
 let repeatMode: 0 | 1 | 2 = 0;
 let isPlaying = false;
-let proxyPort: number | null = null;
+let proxySession: ProxySession | null = null;
 let downloadMode = localStorage.getItem('download_mode') || 'manual';
 
 // Remember playback position so we can resume after a network blip
@@ -2371,7 +2372,7 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
     };
 
     if (track.source_type === 'youtube_stream') {
-        if (!proxyPort) {
+        if (!proxySession) {
             albumArtEl.classList.remove('loading');
             await tauriMessage("Proxy server is not ready yet.", {
                 title: 'Player Starting',
@@ -2380,7 +2381,7 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
             return;
         }
 
-        audio.src = `http://127.0.0.1:${proxyPort}/stream?yt_id=${track.file_path_or_url}`;
+        audio.src = streamUrl(proxySession, track.file_path_or_url);
         // Force the fetch to start immediately in every webview.
         audio.load();
         // Auto-download runs in the background — never block playback on it.
@@ -2531,7 +2532,7 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
             // Detach the consumed original listener before rebinding
             detachAudioErrorListener();
 
-            audio.src = `http://127.0.0.1:${proxyPort}/stream?yt_id=${alt.id}`;
+            audio.src = streamUrl(proxySession, alt.id);
 
             const altErrorHandler = () => {
                 if (isPlaying && audio.readyState >= 2 && !audio.error) {
@@ -2567,7 +2568,7 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
         streamRetryIntentKey = null;
     }, { once: true });
     // ── Prefetch the next track's stream URL in the background ──
-    if (proxyPort && !window.__audosRateLimited) {
+    if (proxySession && !window.__audosRateLimited) {
         const nextTrack = userQueue[0]
             ?? (contextIndex + 1 < contextQueue.length ? contextQueue[contextIndex + 1] : null);
 
@@ -2581,7 +2582,7 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
                 if (window.__audosRateLimited) return;
 
                 fetch(
-                    `http://127.0.0.1:${proxyPort}/stream?yt_id=${nextTrack.file_path_or_url}`,
+                    streamUrl(proxySession, nextTrack.file_path_or_url),
                     { headers: { 'Range': 'bytes=0-0' }, cache: 'no-store' }
                 ).catch(() => {});
             };
@@ -5030,7 +5031,7 @@ async function deduplicateDownloads() {
 window.addEventListener('DOMContentLoaded', () => {
     const getPort = async () => {
         try {
-            proxyPort = await invoke('get_proxy_port');
+            proxySession = await invoke<ProxySession>('get_proxy_session');
         } catch {
             setTimeout(getPort, 500);
         }

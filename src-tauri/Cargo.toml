@@ -20,6 +20,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
@@ -50,7 +51,6 @@ tauri-plugin-process = "2"
 [dev-dependencies]
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 base64 = "0.22.1"
-rand_core = { version = "0.6", features = ["getrandom"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_UI_Shell"] }
