@@ -1,3 +1,4 @@
+import { artworkUrl, coverStyle, escapeHtml, metadataText } from './metadata.ts';
 import './styles.css';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { open, confirm as tauriConfirm, message as tauriMessage } from '@tauri-apps/plugin-dialog';
@@ -17,16 +18,6 @@ const dragState = {
 function clearAllDropIndicators() {
     document.querySelectorAll('.q-item--drop-above, .q-item--drop-below')
         .forEach(el => el.classList.remove('q-item--drop-above', 'q-item--drop-below'));
-}
-
-// HTML escape — defends against quotes in track titles breaking innerHTML
-function escapeHtml(s: string): string {
-    return s
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
 }
 
 // localStorage key for queue open/closed state
@@ -250,7 +241,7 @@ function showUpdateSplash(version: string) {
         <div class="update-splash-content">
             <img src="/icons/logo.svg" alt="" class="update-splash-logo" />
             <h1 class="update-splash-title">Updating Audos</h1>
-            <p class="update-splash-version">Version ${version}</p>
+            <p class="update-splash-version">Version ${escapeHtml(version)}</p>
             <div class="update-splash-bar-bg">
                 <div class="update-splash-bar-fill is-indeterminate" id="update-bar-fill"></div>
             </div>
@@ -1014,7 +1005,7 @@ function renderSidebarPlaylist() {
             ${thumbHtml}
             <div class="item-info">
                 <p class="item-title-row">
-                    <span class="item-title-text" title="${pl.name}">${pl.name}</span>
+                    <span class="item-title-text"></span>
                     <span class="item-actions">
                         <button class="rename-pl-btn" data-idx="${idx}" title="Rename">
                             <img src="/icons/edit.svg" />
@@ -1027,6 +1018,9 @@ function renderSidebarPlaylist() {
                 <p class="subtitle item-subtitle">${count} songs</p>
             </div>
         `;
+
+        const label = item.querySelector<HTMLElement>('.item-title-text')!;
+        label.title = label.textContent = metadataText(pl.name);
 
         item.onclick = (e) => {
             if ((e.target as HTMLElement).closest('button')) return;
@@ -1293,7 +1287,7 @@ function renderHomeView() {
         playlists.slice(0, 8).forEach((pl) => {
             const tracks = getPlaylistTracks(pl);
             const trackWithThumb = tracks.find(t => t.thumbnail);
-            const thumbUrl = trackWithThumb?.thumbnail || '';
+            const thumbUrl = artworkUrl(trackWithThumb?.thumbnail);
 
             const item = document.createElement('div');
             item.className = 'quick-item';
@@ -1304,12 +1298,17 @@ function renderHomeView() {
             } else if (pl.folderPath === 'VIRTUAL_DOWNLOADS') {
                 imgHtml = `<div class="img item-img--downloads"><img src="/icons/downloaded.svg" /></div>`;
             } else if (thumbUrl) {
-                imgHtml = `<div class="img" style="background: url('${thumbUrl}') center/cover;"></div>`;
+                imgHtml = `<div class="img"></div>`;
             } else {
                 imgHtml = `<div class="img item-img--folder"></div>`;
             }
 
-            item.innerHTML = `${imgHtml}<span>${pl.name}</span>`;
+            item.innerHTML = imgHtml;
+            const cover = item.querySelector<HTMLElement>('.img:not(.item-img--liked):not(.item-img--downloads)');
+            if (cover && thumbUrl) cover.style.background = coverStyle(thumbUrl) + ' center/cover';
+            const label = document.createElement('span');
+            label.textContent = metadataText(pl.name);
+            item.appendChild(label);
 
             item.onclick = () => {
                 activePlaylistIndex = playlists.findIndex(p => p.folderPath === pl.folderPath);
@@ -1378,10 +1377,13 @@ function renderHomeView() {
                 card.className = 'album-card';
                 card.setAttribute('data-source', 'youtube_stream');
                 card.innerHTML = `
-                    <div class="album-art" style="background-image: url('${t.thumbnail}');"></div>
-                    <div class="album-title">${t.title}</div>
-                    <div class="album-artist">${t.uploader}</div>
+                    <div class="album-art"></div>
+                    <div class="album-title"></div>
+                    <div class="album-artist"></div>
                 `;
+                card.querySelector<HTMLElement>('.album-art')!.style.backgroundImage = coverStyle(t.thumbnail);
+                card.querySelector('.album-title')!.textContent = metadataText(t.title);
+                card.querySelector('.album-artist')!.textContent = metadataText(t.uploader);
                 card.onclick = () => {
                     playContext(allTracks, i, feed.category);
                 };
@@ -1544,7 +1546,10 @@ function renderHomeView() {
             if (myToken !== homeRenderToken) return;
             console.error('[home] Batch failed:', e);
             if (!append) {
-                feedsContainer.innerHTML = `<p class="feed-error">Couldn't load feed! — ${e}</p>`;
+                const message = document.createElement('p');
+                message.className = 'feed-error';
+                message.textContent = "Couldn't load feed! — " + String(e);
+                feedsContainer.replaceChildren(message);
             }
         } finally {
             if (myToken === homeRenderToken) {
@@ -1887,8 +1892,12 @@ function renderTracks(tracks: Track[], titleOverride?: string) {
 
     const thumb = document.createElement('div');
     thumb.className = 'track-row-thumb';
-    if (track.thumbnail) {
-        thumb.innerHTML = `<img src="${track.thumbnail}" referrerpolicy="no-referrer" />`;
+    const thumbnail = artworkUrl(track.thumbnail);
+    if (thumbnail) {
+        const image = document.createElement('img');
+        image.referrerPolicy = 'no-referrer';
+        image.src = thumbnail;
+        thumb.appendChild(image);
     } else {
         thumb.innerHTML = '<img src="/icons/music-note.svg" class="track-row-thumb-placeholder" />';
     }
@@ -1907,7 +1916,10 @@ function renderTracks(tracks: Track[], titleOverride?: string) {
         prefixImg = '<img src="/icons/downloaded.svg" class="track-row-prefix-icon track-row-prefix-icon--downloaded" />';
     }
 
-    titleRow.innerHTML = `${prefixImg}<span>${track.title || 'Unknown Title'}</span>`;
+    titleRow.innerHTML = prefixImg;
+    const label = document.createElement('span');
+    label.textContent = metadataText(track.title) || 'Unknown Title';
+    titleRow.appendChild(label);
 
     const subtitle = document.createElement('div');
     subtitle.className = 'track-row-subtitle';
@@ -2329,7 +2341,7 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
         titleEl.textContent = track.title || 'Unknown Title';
         artistEl.textContent = track.artist_name || 'Unknown Artist';
         if (track.thumbnail) {
-            albumArtEl.style.backgroundImage = `url('${track.thumbnail}')`;
+            albumArtEl.style.backgroundImage = coverStyle(track.thumbnail);
             albumArtEl.style.backgroundSize = 'cover';
             albumArtEl.style.backgroundPosition = 'center';
         } else {
@@ -2604,8 +2616,8 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
             title: track.title || 'Unknown Title',
             artist: track.artist_name || 'Unknown Artist',
             album: track.album_name || '',
-            artwork: track.thumbnail ? [
-                { src: track.thumbnail, sizes: '480x360', type: 'image/jpeg' }
+            artwork: artworkUrl(track.thumbnail) ? [
+                { src: artworkUrl(track.thumbnail), sizes: '480x360', type: 'image/jpeg' }
             ] : []
         });
 
@@ -2626,13 +2638,13 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
 
     if (track.thumbnail) {
         // Mini album art in the now-playing block
-        albumArtEl.style.backgroundImage = `url('${track.thumbnail}')`;
+        albumArtEl.style.backgroundImage = coverStyle(track.thumbnail);
         albumArtEl.style.backgroundSize = 'cover';
         albumArtEl.style.backgroundPosition = 'center';
 
         // Blurred card backdrop
         if (playerBackdrop) {
-            playerBackdrop.style.backgroundImage = `url('${track.thumbnail}')`;
+            playerBackdrop.style.backgroundImage = coverStyle(track.thumbnail);
             playerBackdrop.classList.add('visible');
         }
 
@@ -2998,7 +3010,7 @@ function renderQueuePanel() {
         cell.className = 'queue-peek-cell' + (i === 0 && t ? ' queue-peek-cell--current' : '');
 
         if (t?.thumbnail) {
-            cell.style.backgroundImage = `url('${t.thumbnail}')`;
+            cell.style.backgroundImage = coverStyle(t.thumbnail);
         } else {
             cell.innerHTML = `<img src="/icons/music-note.svg" />`;
         }
@@ -3290,7 +3302,7 @@ function renderQueuePanel() {
         const headerRow = document.createElement('div');
         headerRow.className = 'queue-section-header';
         headerRow.innerHTML = `
-            <div class="queue-section-title">Next from: ${contextName || 'Queue'}</div>
+            <div class="queue-section-title">Next from: ${escapeHtml(contextName || 'Queue')}</div>
             <div class="queue-section-count">${contextUpcoming.length}</div>
         `;
         ctxSection.appendChild(headerRow);
@@ -3494,7 +3506,7 @@ function buildQueueItem(track: Track, opts: QueueItemOpts): HTMLElement {
     // Thumb
     const thumb = document.createElement('div');
     thumb.className = 'q-thumb';
-    if (track.thumbnail) thumb.style.backgroundImage = `url('${track.thumbnail}')`;
+    if (track.thumbnail) thumb.style.backgroundImage = coverStyle(track.thumbnail);
     item.appendChild(thumb);
 
     // Info
@@ -3899,7 +3911,7 @@ libraryTabs.forEach(tab => {
                         <img src="/icons/music-note.svg" />
                     </div>
                     <div class="item-info">
-                        <p class="title">${artist}</p>
+                        <p class="title">${escapeHtml(artist)}</p>
                         <p class="subtitle">Artist</p>
                     </div>
                 `;
@@ -3919,18 +3931,19 @@ libraryTabs.forEach(tab => {
             }
             albums.sort().forEach(album => {
                 const albumTracks = currentTracks.filter(t => t.album_name === album);
-                const thumb = albumTracks.find(t => t.thumbnail)?.thumbnail;
+                const thumb = artworkUrl(albumTracks.find(t => t.thumbnail)?.thumbnail);
                 const item = document.createElement('div');
                 item.className = 'list-item';
                 item.innerHTML = `
-                    <div class="item-img item-img--album" ${thumb ? `style="background: url('${thumb}') center/cover;"` : ''}>
+                    <div class="item-img item-img--album">
                         ${!thumb ? '<img src="/icons/music-note.svg" />' : ''}
                     </div>
                     <div class="item-info">
-                        <p class="title">${album}</p>
+                        <p class="title">${escapeHtml(album)}</p>
                         <p class="subtitle">Album • ${albumTracks.length} songs</p>
                     </div>
                 `;
+                if (thumb) item.querySelector<HTMLElement>('.item-img')!.style.background = coverStyle(thumb) + ' center/cover';
                 item.onclick = () => {
                     isShowingPlaylist = false;
                     displayedTracks = albumTracks;
@@ -4188,7 +4201,7 @@ if (lyricsBtn) {
             if (!hasSynced && !hasPlain) {
                 // Render a nice "No lyrics" state instead of a blank screen
                 overlay.innerHTML = `
-                    <div class="lyrics-bg" style="background-image: url('${currentTrack.thumbnail || ''}')"></div>
+                    <div class="lyrics-bg"></div>
                     <div class="lyrics-fullscreen-header">
                         <div class="lyrics-track-info">
                             <h2>${escapeHtml(currentTrack.title || '')}</h2>
@@ -4208,6 +4221,7 @@ if (lyricsBtn) {
                         </button>
                     </div>
                 `;
+                overlay.querySelector<HTMLElement>('.lyrics-bg')!.style.backgroundImage = coverStyle(currentTrack.thumbnail);
                 document.body.appendChild(overlay);
 
                 overlay.querySelector('#no-lyrics-report-btn')?.addEventListener('click', async () => {
@@ -4249,11 +4263,11 @@ if (lyricsBtn) {
                 syncedLines.forEach((line, index) => {
                     const text = escapeHtml(line.text);
                     // Clickable — each line carries its own seek time
-                    linesHtml += `<div class="lyrics-line" data-index="${index}" data-time="${line.time_ms}" role="button" tabindex="0">${text}</div>`;
+                    linesHtml += `<div class="lyrics-line" data-index="${index}" data-time="${Number.isFinite(line.time_ms) ? line.time_ms : 0}" role="button" tabindex="0">${text}</div>`;
                 });
 
                 overlay.innerHTML = `
-                    <div class="lyrics-bg" style="background-image: url('${currentTrack.thumbnail || ''}')"></div>
+                    <div class="lyrics-bg"></div>
                     <div class="lyrics-fullscreen-header">
                         <div class="lyrics-track-info">
                             <h2>${escapeHtml(currentTrack.title || '')}</h2>
@@ -4279,6 +4293,7 @@ if (lyricsBtn) {
                     </div>
                 `;
 
+                overlay.querySelector<HTMLElement>('.lyrics-bg')!.style.backgroundImage = coverStyle(currentTrack.thumbnail);
                 document.body.appendChild(overlay);
 
                 const scrollContainer = document.getElementById('lyrics-scroll-container') as HTMLElement;
@@ -4403,7 +4418,7 @@ if (lyricsBtn) {
                 }).join('');
 
                 overlay.innerHTML = `
-                    <div class="lyrics-bg" style="background-image: url('${currentTrack.thumbnail || ''}')"></div>
+                    <div class="lyrics-bg"></div>
                     <div class="lyrics-fullscreen-header">
                         <div class="lyrics-track-info">
                             <h2>${escapeHtml(currentTrack.title || '')}</h2>
@@ -4415,6 +4430,7 @@ if (lyricsBtn) {
                         ${plainLines}
                     </div>
                 `;
+                overlay.querySelector<HTMLElement>('.lyrics-bg')!.style.backgroundImage = coverStyle(currentTrack.thumbnail);
                 document.body.appendChild(overlay);
             }
             
@@ -4622,7 +4638,7 @@ const profileBtn = document.getElementById('profile-btn');
 function loadProfilePicture() {
     const savedPicPath = localStorage.getItem('profile_picture_path');
     if (savedPicPath && profileBtn) {
-        profileBtn.style.backgroundImage = `url('${convertFileSrc(savedPicPath)}')`;
+        profileBtn.style.backgroundImage = `url("${convertFileSrc(savedPicPath)}")`;
         profileBtn.style.backgroundSize = 'cover';
         profileBtn.style.backgroundPosition = 'center';
     }
@@ -4653,7 +4669,7 @@ function loadAppBackground() {
         document.body.classList.add('has-bg-video');
         video.play().catch(e => console.warn('[bg-video] autoplay blocked:', e));
     } else {
-        document.body.style.backgroundImage = `url('${convertFileSrc(savedPath)}')`;
+        document.body.style.backgroundImage = `url("${convertFileSrc(savedPath)}")`;
     }
 }
 
@@ -4725,7 +4741,7 @@ profileBtn?.addEventListener('contextmenu', (e) => {
             if (selected && typeof selected === 'string') {
                 localStorage.setItem('profile_picture_path', selected);
                 if (profileBtn) {
-                    profileBtn.style.backgroundImage = `url('${convertFileSrc(selected)}')`;
+                    profileBtn.style.backgroundImage = `url("${convertFileSrc(selected)}")`;
                     profileBtn.style.backgroundSize = 'cover';
                     profileBtn.style.backgroundPosition = 'center';
                 }
@@ -5300,8 +5316,9 @@ function openVinylMode() {
             // Reset record color to default dark vinyl
             recordEl.style.background = 'radial-gradient(circle closest-side, #171717 0 50%, #0a0a0a 50.5% 100%)';
 
-            if (track.thumbnail) {
-                const url = `url("${String(track.thumbnail).replace(/"/g, '%22')}")`;
+            const thumbnail = artworkUrl(track.thumbnail);
+            if (thumbnail) {
+                const url = coverStyle(thumbnail);
                 labelEl.style.backgroundImage = url;
                 bgEl.style.backgroundImage = url;
                 bgEl.classList.add('is-on');
@@ -5330,7 +5347,7 @@ function openVinylMode() {
                     
                     recordEl.style.background = `radial-gradient(circle closest-side, rgba(${mix(r)}, ${mix(g)}, ${mix(b)}, 1) 0 50%, rgba(${mix(r)}, ${mix(g)}, ${mix(b)}, 0.6) 50.5% 100%)`;
                 };
-                img.src = track.thumbnail;
+                img.src = thumbnail;
             } else {
                 labelEl.style.backgroundImage = 'none';
                 bgEl.classList.remove('is-on');
