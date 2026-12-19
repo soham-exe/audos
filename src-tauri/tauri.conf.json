@@ -26,7 +26,19 @@
                                 }
                             ],
                 "security":  {
-                                 "csp":  null,
+                                 "csp":  {
+                                     "default-src": "'none'",
+                                     "base-uri": "'none'",
+                                     "form-action": "'none'",
+                                     "object-src": "'none'",
+                                     "script-src": "'self'",
+                                     "style-src": "'self' https://fonts.googleapis.com",
+                                     "style-src-attr": "'unsafe-inline'",
+                                     "font-src": "'self' https://fonts.gstatic.com",
+                                     "img-src": "'self' data: asset: http://asset.localhost https://i.ytimg.com",
+                                     "media-src": "'self' asset: http://asset.localhost http://127.0.0.1:*",
+                                     "connect-src": "'self' ipc: http://ipc.localhost http://127.0.0.1:* https://www.gstatic.com/generate_204"
+                                 },
                                  "assetProtocol":  {
                                                        "enable":  true,
                                                        "scope":  [
