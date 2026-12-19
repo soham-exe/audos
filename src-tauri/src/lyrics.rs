@@ -729,23 +729,47 @@ pub async fn report_lyrics_issue(
     })).await
 }
 
-async fn post_report(body: &serde_json::Value) -> Result<(), String> {
-    let client = reqwest::Client::new();
-    // Rename this if you change the worker URL in the future
-    let worker_url = "https://audos-lyrics-reporter.soham-2004.workers.dev/";
-    let secret = env!("AUDOS_SECRET");
+fn report_request(body: &serde_json::Value) -> Result<reqwest::RequestBuilder, String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
 
-    let resp = client.post(worker_url)
+    Ok(client
+        .post("https://audos-lyrics-reporter.soham-2004.workers.dev/")
         .header("User-Agent", "Audos-App")
-        .header("X-Audos-Secret", secret)
-        .json(body)
+        .json(body))
+}
+
+async fn post_report(body: &serde_json::Value) -> Result<(), String> {
+    let resp = report_request(body)?
         .send()
         .await
         .map_err(|e| e.to_string())?;
 
-    if resp.status().is_success() {
-        Ok(())
-    } else {
-        Err(format!("Worker error: {}", resp.status()))
+    match resp.status() {
+        status if status.is_success() => Ok(()),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            Err("The reporting service does not yet accept public client reports.".into())
+        }
+        status => Err(format!("Worker error: {status}")),
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn builds_a_public_report_without_credentials() {
+        let body = serde_json::json!({"action": "missing_lyrics", "title": "Example"});
+        let request = report_request(&body).unwrap().build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().scheme(), "https");
+        assert_eq!(request.headers().len(), 2);
+        assert_eq!(request.headers()["user-agent"], "Audos-App");
+        assert_eq!(request.headers()["content-type"], "application/json");
+        assert_eq!(request.body().unwrap().as_bytes().unwrap(), serde_json::to_vec(&body).unwrap());
     }
 }
