@@ -92,14 +92,9 @@ pub fn run() {
                 // Download/verify yt-dlp
                 match yt_setup::download_yt_dlp(&dir).await {
                     Ok(path) => {
-                        if let Ok(ver) = yt_setup::verify_yt_dlp(&path) {
-                            yt_bridge::set_yt_dlp_path(path.to_string_lossy().to_string());
-                            println!("[yt-dlp] ready (v{})", ver);
-
-                            // Mark yt-dlp as ready
-                            let setup = handle.state::<SetupState>();
-                            *setup.yt_dlp_ready.lock().unwrap() = true;
-                        }
+                        yt_bridge::set_yt_dlp_path(path);
+                        let setup = handle.state::<SetupState>();
+                        *setup.yt_dlp_ready.lock().unwrap() = true;
                     }
                     Err(e) => eprintln!("[yt-dlp] setup failed: {}", e),
                 }

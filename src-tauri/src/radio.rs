@@ -1,6 +1,5 @@
-use crate::yt_bridge::{get_yt_dlp_path, YtTrack};
+use crate::yt_bridge::{verified_command, YtTrack};
 use serde_json::Value;
-use tokio::process::Command;
 
 #[cfg(windows)]
 #[allow(unused_imports)]
@@ -20,9 +19,7 @@ pub async fn fetch_related_tracks(yt_id: String) -> Result<Vec<YtTrack>, String>
 
     println!("[radio] fetching related for: {}", yt_id);
 
-    let yt_exe = get_yt_dlp_path();
-    crate::yt_bridge::throttle_ytdlp().await;
-    let mut cmd = Command::new(&yt_exe);
+    let (mut cmd, _verified) = verified_command().await?;
 
     #[cfg(windows)]
     {

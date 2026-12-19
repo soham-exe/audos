@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 static LAST_SPAWN: OnceLock<Mutex<Instant>> = OnceLock::new();
 
 /// Global throttle: ensures no two yt-dlp processes start within 1.2s of each other.
-/// Call this right before every `Command::new(&yt_exe)`.
 pub async fn throttle_ytdlp() {
     let lock = LAST_SPAWN.get_or_init(|| {
         Mutex::new(Instant::now() - Duration::from_secs(10))
@@ -32,17 +31,22 @@ pub async fn throttle_ytdlp() {
 #[allow(unused_imports)]
 use std::os::windows::process::CommandExt;
 
-static YT_DLP_PATH: OnceLock<String> = OnceLock::new();
+static YT_DLP_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
-pub fn set_yt_dlp_path(path: String) {
+pub fn set_yt_dlp_path(path: std::path::PathBuf) {
     let _ = YT_DLP_PATH.set(path);
 }
 
-pub fn get_yt_dlp_path() -> String {
-    YT_DLP_PATH
-        .get()
-        .cloned()
-        .unwrap_or_else(|| "yt-dlp".to_string())
+/// Keep the verified file open for the lifetime of the child.
+pub async fn verified_command() -> Result<(tokio::process::Command, std::fs::File), String> {
+    throttle_ytdlp().await;
+    let path = YT_DLP_PATH.get().ok_or("yt-dlp is not ready")?;
+    let guard = tokio::task::spawn_blocking(move || crate::yt_setup::verified_file(path))
+        .await
+        .map_err(|e| e.to_string())??;
+    let mut command = tokio::process::Command::new(path);
+    command.args(["--ignore-config", "--no-plugin-dirs"]);
+    Ok((command, guard))
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -60,12 +64,10 @@ pub async fn find_alternative(
     artist: String,
     duration: i64,
 ) -> Result<Option<YtTrack>, String> {
-    let yt_exe = get_yt_dlp_path();
     // Quoted search forces YouTube to treat the whole phrase as one query
     let query = format!("ytsearch5:\"{}\" \"{}\"", title, artist);
 
-    throttle_ytdlp().await;
-    let mut cmd = tokio::process::Command::new(&yt_exe);
+    let (mut cmd, _verified) = verified_command().await?;
     #[cfg(windows)]
     { cmd.creation_flags(0x08000000); }
 
@@ -124,12 +126,10 @@ pub async fn find_alternative(
 
 #[tauri::command]
 pub async fn search_youtube(query: String) -> Result<Vec<YtTrack>, String> {
-    let yt_exe = get_yt_dlp_path();
     let search_query = format!("ytsearch10:{}", query);
 
     // Create the command
-    throttle_ytdlp().await;
-    let mut cmd = tokio::process::Command::new(&yt_exe);
+    let (mut cmd, _verified) = verified_command().await?;
 
     // APPLY THE HIDE FLAG HERE
     #[cfg(windows)]
@@ -173,11 +173,9 @@ pub async fn search_youtube(query: String) -> Result<Vec<YtTrack>, String> {
 }
 
 pub async fn get_stream_url(yt_id: &str) -> Result<String, String> {
-    let yt_exe = get_yt_dlp_path();
 
     for attempt in 1..=3 {
-        throttle_ytdlp().await;
-        let mut cmd = tokio::process::Command::new(&yt_exe);
+        let (mut cmd, _verified) = verified_command().await?;
         #[cfg(windows)]
         { cmd.creation_flags(0x08000000); }
 

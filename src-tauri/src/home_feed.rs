@@ -1,8 +1,7 @@
-use crate::yt_bridge::{get_yt_dlp_path, YtTrack};
+use crate::yt_bridge::{verified_command, YtTrack};
 // use chrono::format::Numeric::Year;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::process::Command;
 use chrono::{Datelike, Local};
 use std::sync::OnceLock;
 use std::collections::HashMap;
@@ -247,9 +246,7 @@ async fn fetch_from_search(query: &str) -> Result<Vec<YtTrack>, String> {
         urlencoding(query)
     );
 
-    let yt_exe = get_yt_dlp_path();
-    crate::yt_bridge::throttle_ytdlp().await;
-    let mut cmd = Command::new(&yt_exe);
+    let (mut cmd, _verified) = verified_command().await?;
 
     #[cfg(windows)]
     {
@@ -426,9 +423,7 @@ async fn fetch_playlist_contents(query: &str) -> Result<Vec<YtTrack>, String> {
     let playlist_url = resolve_playlist_url(query).await?;
 
     // ── Fetch playlist contents ──
-    let yt_exe = get_yt_dlp_path();
-    crate::yt_bridge::throttle_ytdlp().await;
-    let mut cmd = Command::new(&yt_exe);
+    let (mut cmd, _verified) = verified_command().await?;
 
     #[cfg(windows)]
     { cmd.creation_flags(0x08000000); }
@@ -520,9 +515,7 @@ async fn resolve_playlist_url(query: &str) -> Result<String, String> {
         urlencoding(&format!("{} playlist", query))
     );
 
-    let yt_exe = get_yt_dlp_path();
-    crate::yt_bridge::throttle_ytdlp().await;
-    let mut cmd = Command::new(&yt_exe);
+    let (mut cmd, _verified) = verified_command().await?;
 
     #[cfg(windows)]
     { cmd.creation_flags(0x08000000); }

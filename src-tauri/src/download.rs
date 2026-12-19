@@ -1,4 +1,4 @@
-use crate::yt_bridge::get_yt_dlp_path;
+use crate::yt_bridge::verified_command;
 
 /// Sanitize a string to be a valid filename
 fn sanitize_filename(name: &str) -> String {
@@ -101,11 +101,9 @@ pub async fn download_yt_track(
         counter += 1;
     }
     
-    let yt_exe = get_yt_dlp_path();
 
     // Create the command
-    crate::yt_bridge::throttle_ytdlp().await;
-    let mut cmd = tokio::process::Command::new(&yt_exe);
+    let (mut cmd, _verified) = verified_command().await?;
 
     // APPLY THE HIDE FLAG HERE
     #[cfg(windows)]

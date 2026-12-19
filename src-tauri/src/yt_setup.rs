@@ -1,290 +1,119 @@
-use reqwest::Client;
-use std::fs;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(windows)]
-#[allow(unused_imports)]
-use std::os::windows::process::CommandExt;
+use std::time::Duration;
+use tempfile::NamedTempFile;
 
-const MIN_FILE_SIZE: u64 = 15_000_000;
-const MAX_AGE_DAYS: u64 = 15; // Fallback: re-download if we can't reach GitHub
-const VERSION_FILE_NAME: &str = "yt-dlp.version";
+// yt-dlp.exe from https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12
+// Before changing this pin, verify SHA2-256SUMS.sig against upstream public.key
+// (AC0CBBE6848D6A873464AF4E57CF65933B5A7581) and review the Windows x64 entry.
+const VERSION: &str = "2026.12.12";
+const SHA256: &str = "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6";
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-fn version_file_path(app_dir: &Path) -> PathBuf {
-    app_dir.join(VERSION_FILE_NAME)
+fn verify(path: &Path, expected: &str) -> io::Result<File> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("Expected a regular helper file"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Deny writes and deletion while hashing and launching on Windows.
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    let mut file = options.open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 32768];
+    let mut total = 0;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_BYTES {
+            return Err(io::Error::other("Helper exceeds size limit"));
+        }
+        digest.update(&buffer[..n]);
+    }
+    if format!("{:x}", digest.finalize()) != expected {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Unverified yt-dlp"));
+    }
+    Ok(file)
 }
 
-fn read_cached_version(app_dir: &Path) -> Option<String> {
-    fs::read_to_string(version_file_path(app_dir))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+pub fn verified_file(path: &Path) -> Result<File, String> {
+    verify(path, SHA256).map_err(|e| e.to_string())
 }
 
-fn write_cached_version(app_dir: &Path, version: &str) {
-    if let Err(e) = fs::write(version_file_path(app_dir), version) {
-        eprintln!("[yt-dlp] Failed to write version file: {}", e);
-    }
-}
-
-/// Fetch the latest yt-dlp version tag from GitHub's release redirect.
-/// Returns Err if the network is unavailable — caller falls back to age check.
-async fn get_latest_version_from_github() -> Result<String, String> {
-    let client = Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Audos")
-        .timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none()) // Don't follow — we want the Location header
-        .build()
-        .map_err(|e| format!("Client build failed: {}", e))?;
-
-    let response = client
-        .get("https://github.com/yt-dlp/yt-dlp/releases/latest")
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-
-    // GitHub returns 302 Found with a Location header
-    let status = response.status();
-    if !status.is_redirection() {
-        return Err(format!("Unexpected status: {}", status));
-    }
-
-    let location = response
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .ok_or("No Location header")?
-        .to_str()
-        .map_err(|e| format!("Bad Location header: {}", e))?;
-
-    // Location looks like: https://github.com/yt-dlp/yt-dlp/releases/tag/2026.08.19
-    // Extract the last path segment
-    let tag = location
-        .rsplit('/')
-        .next()
-        .ok_or("Could not parse tag from Location")?
-        .to_string();
-
-    if tag.is_empty() {
-        return Err("Empty tag".to_string());
-    }
-
-    Ok(tag)
+fn install(mut staged: NamedTempFile, destination: &Path, expected: &str) -> io::Result<()> {
+    staged.flush()?;
+    staged.as_file().sync_all()?;
+    // Close the writable handle before requesting exclusive read sharing.
+    let staged = staged.into_temp_path();
+    verify(&staged, expected)?;
+    staged.persist(destination).map_err(|e| e.error)?;
+    Ok(())
 }
 
 pub async fn download_yt_dlp(app_dir: &Path) -> Result<PathBuf, String> {
-    let yt_dlp_path = app_dir.join("yt-dlp.exe");
-
-    // Try the remote version check first
-    let remote_version = match get_latest_version_from_github().await {
-        Ok(v) => {
-            println!("[yt-dlp] Latest version on GitHub: {}", v);
-            Some(v)
-        }
-        Err(e) => {
-            println!("[yt-dlp] Could not check GitHub ({}), falling back to age check", e);
-            None
-        }
-    };
-
-    // Decide whether to download
-    let needs_download = match (&remote_version, &yt_dlp_path) {
-        (Some(remote), path) if path.exists() => {
-            // Try cache first, fall back to spawning --version
-            let local = read_cached_version(app_dir)
-                .or_else(|| {
-                    match get_local_version(path) {
-                        Ok(v) => {
-                            write_cached_version(app_dir, &v);
-                            Some(v)
-                        }
-                        Err(_) => None,
-                    }
-                });
-
-            match local {
-                Some(local) if local == *remote => {
-                    println!("[yt-dlp] Local version {} is up to date (cached)", local);
-                    false
-                }
-                Some(local) => {
-                    println!("[yt-dlp] Local {} vs remote {} — updating", local, remote);
-                    true
-                }
-                None => {
-                    println!("[yt-dlp] Could not determine local version, will download");
-                    true
-                }
-            }
-        }
-        (Some(_), _) => true,
-        (None, path) => !is_valid_yt_dlp_by_age(path)?,
-    };
-
-    if !needs_download && yt_dlp_path.exists() {
-        println!("[yt-dlp] Using existing binary at: {:?}", yt_dlp_path);
-        return Ok(yt_dlp_path);
+    // Distinct names keep earlier releases intact on update failure. Only
+    // the reviewed version may be selected, even when the network is down.
+    let destination = app_dir.join(format!("yt-dlp-{VERSION}.exe"));
+    if verified_file(&destination).is_ok() {
+        return Ok(destination);
     }
 
-    if !app_dir.exists() {
-        fs::create_dir_all(app_dir)
-            .map_err(|e| format!("Failed to create app directory: {}", e))?;
-    }
-
-    let urls = [
-        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
-        "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp.exe",
-    ];
-
-    let mut last_error = String::from("No URL attempted");
-
-    for url in &urls {
-        println!("[yt-dlp] Attempting download from: {}", url);
-
-        let client = Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Audos")
-            .timeout(std::time::Duration::from_secs(300))
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .build()
-            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-        match client.get(*url).send().await {
-            Ok(response) => {
-                println!("[yt-dlp] Response status: {}", response.status());
-
-                if !response.status().is_success() {
-                    last_error = format!("HTTP {}", response.status());
-                    continue;
-                }
-
-                match response.bytes().await {
-                    Ok(bytes) => {
-                        println!("[yt-dlp] Downloaded {} bytes", bytes.len());
-
-                        if (bytes.len() as u64) < MIN_FILE_SIZE {
-                            last_error = format!("File too small: {} bytes", bytes.len());
-                            continue;
-                        }
-
-                        let temp_path = app_dir.join("yt-dlp.exe.tmp");
-                        if let Err(e) = fs::write(&temp_path, &bytes) {
-                            last_error = format!("Write failed: {}", e);
-                            continue;
-                        }
-
-                        if yt_dlp_path.exists() {
-                            let _ = fs::remove_file(&yt_dlp_path);
-                        }
-
-                        if let Err(e) = fs::rename(&temp_path, &yt_dlp_path) {
-                            last_error = format!("Rename failed: {}", e);
-                            continue;
-                        }
-
-                        println!("[yt-dlp] Successfully downloaded to: {:?}", yt_dlp_path);
-
-                        if let Some(ref remote) = remote_version {
-                            write_cached_version(app_dir, remote);
-                        }
-
-                        return Ok(yt_dlp_path);
-                    }
-                    Err(e) => {
-                        last_error = format!("Read bytes failed: {}", e);
-                        continue;
-                    }
-                }
-            }
-            Err(e) => {
-                last_error = format!("Request failed: {}", e);
-                continue;
-            }
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!("https://github.com/yt-dlp/yt-dlp/releases/download/{VERSION}/yt-dlp.exe");
+    let mut response = client.get(url).send().await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| e.without_url().to_string())?;
+    let mut staged = NamedTempFile::new_in(app_dir).map_err(|e| e.to_string())?;
+    let mut total = 0;
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url().to_string())? {
+        total += chunk.len() as u64;
+        if total > MAX_BYTES {
+            return Err("Helper exceeds download limit".into());
         }
+        staged.write_all(&chunk).map_err(|e| e.to_string())?;
     }
-
-    Err(format!("All download attempts failed. Last error: {}", last_error))
+    install(staged, &destination, SHA256).map_err(|e| e.to_string())?;
+    verified_file(&destination)?;
+    Ok(destination)
 }
 
-/// Read the version string from the local yt-dlp binary by running `--version`.
-fn get_local_version(path: &Path) -> Result<String, String> {
-    let mut cmd = std::process::Command::new(path);
-    cmd.arg("--version");
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x08000000);
-    }
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
-
-    if !output.status.success() {
-        return Err("yt-dlp --version failed".to_string());
-    }
-
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if version.is_empty() {
-        return Err("Empty version".to_string());
-    }
-    Ok(version)
-}
-
-/// Age-based fallback: re-download if the binary is older than MAX_AGE_DAYS
-/// or too small. Used only when GitHub is unreachable.
-fn is_valid_yt_dlp_by_age(path: &Path) -> Result<bool, String> {
-    if !path.exists() {
-        println!("[yt-dlp] Binary not found, will download");
-        return Ok(false);
-    }
-
-    let metadata = fs::metadata(path)
-        .map_err(|e| format!("Failed to get file metadata: {}", e))?;
-
-    if metadata.len() < MIN_FILE_SIZE {
-        println!("[yt-dlp] Existing binary is too small ({} bytes)", metadata.len());
-        return Ok(false);
-    }
-
-    if let Ok(modified_time) = metadata.modified() {
-        if let Ok(modified_duration) = modified_time.duration_since(UNIX_EPOCH) {
-            if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
-                let age_in_seconds = now.as_secs() - modified_duration.as_secs();
-                let max_age_seconds = MAX_AGE_DAYS * 24 * 60 * 60;
-
-                if age_in_seconds > max_age_seconds {
-                    let days_old = age_in_seconds / (24 * 60 * 60);
-                    println!("[yt-dlp] Binary is {} days old, will download", days_old);
-                    return Ok(false);
-                }
-            }
+    #[test]
+    fn only_verified_bytes_replace_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture");
+        let good = b"synthetic helper";
+        let expected = format!("{:x}", Sha256::digest(good));
+        let stage = |bytes: &[u8]| {
+            let mut file = NamedTempFile::new_in(dir.path()).unwrap();
+            file.write_all(bytes).unwrap();
+            file
+        };
+        install(stage(good), &path, &expected).unwrap();
+        assert!(verify(&path, &expected).is_ok());
+        for bad in [b"".as_slice(), b"partial", b"synthetic Helper"] {
+            assert!(install(stage(bad), &path, &expected).is_err());
+            assert_eq!(fs::read(&path).unwrap(), good);
         }
-    }
-
-    Ok(true)
-}
-
-pub fn verify_yt_dlp(yt_dlp_path: &Path) -> Result<String, String> {
-    let mut cmd = std::process::Command::new(yt_dlp_path);
-    cmd.arg("--version");
-
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x08000000);
-    }
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to execute yt-dlp: {}", e))?;
-
-    if output.status.success() {
-        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        println!("[yt-dlp] Version: {}", version);
-        Ok(version)
-    } else {
-        let _ = fs::remove_file(yt_dlp_path);
-        Err(format!(
-            "yt-dlp verification failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ))
+        fs::write(&path, b"changed after installation").unwrap();
+        assert!(verify(&path, &expected).is_err());
+        assert!(verified_file(&path).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
