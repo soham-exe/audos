@@ -2610,14 +2610,15 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
         titleEl.textContent = track.title || 'Unknown Title';
     artistEl.textContent = track.artist_name || 'Unknown Artist';
 
+    const artwork = artworkUrl(track.thumbnail);
     // Update Windows media controls
     if ('mediaSession' in navigator) {
         navigator.mediaSession.metadata = new MediaMetadata({
             title: track.title || 'Unknown Title',
             artist: track.artist_name || 'Unknown Artist',
             album: track.album_name || '',
-            artwork: artworkUrl(track.thumbnail) ? [
-                { src: artworkUrl(track.thumbnail), sizes: '480x360', type: 'image/jpeg' }
+            artwork: artwork ? [
+                { src: artwork, sizes: '480x360', type: 'image/jpeg' }
             ] : []
         });
 
@@ -2636,7 +2637,7 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
     const playerBackdrop = document.getElementById('player-backdrop') as HTMLElement;
     const playerBar = document.getElementById('player-bar') as HTMLElement;
 
-    if (track.thumbnail) {
+    if (artwork) {
         // Mini album art in the now-playing block
         albumArtEl.style.backgroundImage = coverStyle(track.thumbnail);
         albumArtEl.style.backgroundSize = 'cover';
@@ -2644,7 +2645,7 @@ async function playTrack(track: Track, opts?: { isRetry?: boolean }) {
 
         // Blurred card backdrop
         if (playerBackdrop) {
-            playerBackdrop.style.backgroundImage = coverStyle(track.thumbnail);
+            playerBackdrop.style.backgroundImage = albumArtEl.style.backgroundImage;
             playerBackdrop.classList.add('visible');
         }
 
