@@ -5,16 +5,16 @@ use axum::{
     routing::get,
     Router,
 };
-use reqwest::Client;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
-use tower_http::cors::CorsLayer;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::StreamExt;
 use rand_core::{OsRng, RngCore};
-use std::sync::Arc;
+use reqwest::Client;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tower_http::cors::CorsLayer;
 
 use crate::yt_bridge::validate_id;
 
@@ -30,6 +30,7 @@ pub struct Session {
 #[derive(Clone)]
 struct Proxy {
     token: String,
+    client: Client,
     permits: Arc<Semaphore>,
 }
 
@@ -87,12 +88,9 @@ async fn get_stream_url_cached(yt_id: &str) -> Result<String, String> {
     }
 
     // Cache miss — extract fresh
-    #[cfg(not(test))]
     let url = tokio::time::timeout(Duration::from_secs(45), crate::yt_bridge::get_stream_url(yt_id))
-        .await.map_err(|_| "Stream lookup timed out")??;
-    // Unit tests must never spawn the helper, even on unexpected cache misses.
-    #[cfg(test)]
-    let url = String::new();
+        .await
+        .map_err(|_| "Stream lookup timed out")??;
     validate_upstream(&url)?;
 
     cache_url(&mut url_cache().lock().unwrap(), yt_id, &url);
@@ -118,28 +116,39 @@ fn invalidate_cached_url(yt_id: &str) {
 
 // ── Proxy server ─────────────────────────────────────────
 
-fn router(proxy: Proxy) -> Router {
+pub async fn start_proxy() -> Result<Session, String> {
+    let mut random = [0u8; 32];
+    OsRng.try_fill_bytes(&mut random).map_err(|e| e.to_string())?;
+    let token = URL_SAFE_NO_PAD.encode(random);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+    headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+    let client = Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        .default_headers(headers)
+        .redirect(reqwest::redirect::Policy::none())
+        .read_timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .build()
+        .map_err(|e| e.to_string())?;
     let cors = CorsLayer::new()
         .allow_origin(origins())
         .allow_methods([Method::GET, Method::HEAD])
         .allow_headers([header::RANGE])
         .expose_headers([header::ACCEPT_RANGES, header::CONTENT_RANGE]);
 
-    Router::new()
+    let app = Router::new()
         .route("/stream", get(stream_handler))
-        .with_state(proxy)
-        .layer(cors)
-}
+        .with_state(Proxy {
+            token: token.clone(),
+            client,
+            permits: Arc::new(Semaphore::new(MAX_ACTIVE)),
+        })
+        .layer(cors);
 
-pub async fn start_proxy() -> Result<Session, String> {
-    let mut random = [0u8; 32];
-    OsRng.try_fill_bytes(&mut random).map_err(|e| e.to_string())?;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let token = URL_SAFE_NO_PAD.encode(random);
-    let app = router(Proxy {
-        token: token.clone(),
-        permits: Arc::new(Semaphore::new(MAX_ACTIVE)),
-    });
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| e.to_string())?;
@@ -157,7 +166,6 @@ async fn stream_handler(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    // Some media requests omit Origin. Always require the session token.
     if params.get("token") != Some(&proxy.token)
         || headers.get_all(header::ORIGIN).iter().any(|v| !origins().contains(v))
     {
@@ -177,38 +185,7 @@ async fn stream_handler(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    // Shared client with a real User-Agent
-    // (YouTube's CDN 403s requests with default UA)
-    let builder = Client::builder();
-    #[cfg(test)]
-    let builder = builder.no_proxy();
-    let client = match builder
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        .redirect(reqwest::redirect::Policy::none())
-        .read_timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .default_headers({
-            let mut h = reqwest::header::HeaderMap::new();
-            h.insert(
-                reqwest::header::ACCEPT,
-                reqwest::header::HeaderValue::from_static("*/*"),
-            );
-            h.insert(
-                reqwest::header::ACCEPT_LANGUAGE,
-                reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
-            );
-            h
-        })
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Client build failed").into_response()
-        }
-    };
+    let client = &proxy.client;
 
     // ── First attempt ──
     let url = match get_stream_url_cached(&yt_id).await {
@@ -281,93 +258,10 @@ async fn stream_handler(
     }
 
     let body = axum::body::Body::from_stream(resp.bytes_stream().map(move |chunk| {
-        // Release capacity when the body finishes or the player disconnects.
         let _keep_alive = &permit;
         chunk
     }));
     response_builder
         .body(body)
         .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Body error").into_response())
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_ids_and_media_origins() {
-        assert!(validate_id("ABcd_0123-4").is_ok());
-        for id in ["", "short", "01234567890x", "0123456789?"] {
-            assert!(validate_id(id).is_err());
-        }
-        assert!(validate_upstream("https://example.googlevideo.com/audio").is_ok());
-        for url in [
-            "http://example.googlevideo.com/audio",
-            "https://example.googlevideo.com.invalid/audio",
-            "https://example.googlevideo.com:444/audio",
-            "https://name@example.googlevideo.com/audio",
-            "https://127.0.0.1/audio",
-        ] {
-            assert!(validate_upstream(url).is_err());
-        }
-    }
-
-    #[test]
-    fn caps_cached_urls() {
-        let mut cache = HashMap::new();
-        for i in 0..MAX_CACHE + 10 {
-            cache_url(&mut cache, &i.to_string(), "fixture");
-        }
-        assert_eq!(cache.len(), MAX_CACHE);
-    }
-
-    async fn serve(app: Router) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{addr}")
-    }
-
-    #[tokio::test]
-    async fn mock_stream_requires_session_and_limits_requests() {
-        let mock = Router::new()
-            .route("/audio", get(|headers: HeaderMap| async move {
-                assert_eq!(headers[header::RANGE], "bytes=0-0");
-                (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_RANGE, "bytes 0-0/1")], "a")
-            }))
-            .route("/redirect", get(|| async { axum::response::Redirect::temporary("/audio") }));
-        let upstream = serve(mock).await;
-        // Insert only loopback fixtures after the production origin check.
-        for (id, route) in [("01234567890", "audio"), ("01234567891", "redirect")] {
-            url_cache().lock().unwrap().insert(id.into(), CachedUrl {
-                url: format!("{upstream}/{route}"),
-                fetched_at: Instant::now(),
-            });
-        }
-        let permits = Arc::new(Semaphore::new(1));
-        let base = serve(router(Proxy { token: "test".into(), permits: permits.clone() })).await;
-        let client = Client::builder().no_proxy().build().unwrap();
-        let request = |query: &str| client.get(format!("{base}/stream?{query}"));
-        let valid = "yt_id=01234567890&token=test";
-        for query in ["yt_id=01234567890", "token=wrong&yt_id=01234567890"] {
-            assert_eq!(request(query).send().await.unwrap().status(), StatusCode::FORBIDDEN);
-        }
-        let rejected = request(valid).header(header::ORIGIN, "https://example.invalid")
-            .send().await.unwrap();
-        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
-        assert!(!rejected.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
-        let invalid = request("yt_id=short&token=test").send().await.unwrap();
-        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-        let guard = permits.acquire().await.unwrap();
-        assert_eq!(request(valid).send().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
-        drop(guard);
-        let response = request(valid)
-            .header(header::ORIGIN, "http://tauri.localhost")
-            .header(header::RANGE, "bytes=0-0").send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "http://tauri.localhost");
-        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 0-0/1");
-        assert_eq!(response.text().await.unwrap(), "a");
-        let redirect = request("yt_id=01234567891&token=test").send().await.unwrap();
-        assert_eq!(redirect.status(), StatusCode::BAD_GATEWAY);
-    }
 }

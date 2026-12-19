@@ -5029,14 +5029,14 @@ async function deduplicateDownloads() {
 // Init
 // ==========================================
 window.addEventListener('DOMContentLoaded', () => {
-    const getPort = async () => {
+    const getProxySession = async () => {
         try {
             proxySession = await invoke<ProxySession>('get_proxy_session');
         } catch {
-            setTimeout(getPort, 500);
+            setTimeout(getProxySession, 500);
         }
     };
-    getPort();
+    getProxySession();
 
     setTimeout(checkForUpdates, 5000);
     // Safety net — hide splash after 15s no matter what

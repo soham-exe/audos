@@ -3,7 +3,6 @@ export interface ProxySession {
     token: string;
 }
 
-// HTML media elements cannot attach an Authorization header.
 export function streamUrl(session: ProxySession | null, id: string): string {
     if (!session) throw new Error('Proxy is not ready');
     const query = new URLSearchParams({ yt_id: id, token: session.token });
