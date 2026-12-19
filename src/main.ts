@@ -1,9 +1,9 @@
-import { streamUrl, type ProxySession } from './stream.ts';
 import './styles.css';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { open, confirm as tauriConfirm, message as tauriMessage } from '@tauri-apps/plugin-dialog';
 import { check } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
+import { streamUrl, type ProxySession } from './stream.ts';
 
 // ── Shared helpers (hoisted for use throughout the file) ──
 

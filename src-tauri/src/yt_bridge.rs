@@ -181,9 +181,9 @@ pub fn validate_id(id: &str) -> Result<(), String> {
 }
 
 pub async fn get_stream_url(yt_id: &str) -> Result<String, String> {
-    validate_id(yt_id)?;
     let yt_exe = get_yt_dlp_path();
 
+    validate_id(yt_id)?;
     for attempt in 1..=3 {
         throttle_ytdlp().await;
         let mut cmd = tokio::process::Command::new(&yt_exe);
