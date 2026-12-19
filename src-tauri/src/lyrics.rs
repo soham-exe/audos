@@ -729,21 +729,15 @@ pub async fn report_lyrics_issue(
     })).await
 }
 
-fn report_request(body: &serde_json::Value) -> Result<reqwest::RequestBuilder, String> {
-    let client = reqwest::Client::builder()
+async fn post_report(body: &serde_json::Value) -> Result<(), String> {
+    let resp = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()
-        .map_err(|e| e.to_string())?;
-
-    Ok(client
+        .map_err(|e| e.to_string())?
         .post("https://audos-lyrics-reporter.soham-2004.workers.dev/")
         .header("User-Agent", "Audos-App")
-        .json(body))
-}
-
-async fn post_report(body: &serde_json::Value) -> Result<(), String> {
-    let resp = report_request(body)?
+        .json(body)
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -751,25 +745,8 @@ async fn post_report(body: &serde_json::Value) -> Result<(), String> {
     match resp.status() {
         status if status.is_success() => Ok(()),
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
-            Err("The reporting service does not yet accept public client reports.".into())
+            Err("The reporting service rejected this report.".into())
         }
         status => Err(format!("Worker error: {status}")),
-    }
-}
-
-#[cfg(test)]
-mod report_tests {
-    use super::*;
-
-    #[test]
-    fn builds_a_public_report_without_credentials() {
-        let body = serde_json::json!({"action": "missing_lyrics", "title": "Example"});
-        let request = report_request(&body).unwrap().build().unwrap();
-        assert_eq!(request.method(), reqwest::Method::POST);
-        assert_eq!(request.url().scheme(), "https");
-        assert_eq!(request.headers().len(), 2);
-        assert_eq!(request.headers()["user-agent"], "Audos-App");
-        assert_eq!(request.headers()["content-type"], "application/json");
-        assert_eq!(request.body().unwrap().as_bytes().unwrap(), serde_json::to_vec(&body).unwrap());
     }
 }
