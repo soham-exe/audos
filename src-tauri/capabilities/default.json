@@ -5,11 +5,6 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "opener:default",
-    "dialog:default",
-    "fs:default",
-    "fs:allow-read-text-file",
-    "dialog:allow-open",
     "dialog:allow-confirm",
     "dialog:allow-message",
     "dialog:allow-ask",

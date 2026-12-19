@@ -2,15 +2,22 @@ use crate::db::{cleanup_deleted_files, insert_track, DbState};
 use id3::TagLike;
 use rusqlite::Connection;
 use std::path::Path;
+use tauri::Manager;
 use walkdir::WalkDir;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 
 const AUDIO_EXTS: &[&str] = &["mp3", "flac", "m4a", "wav", "ogg", "opus", "aac", "wma"];
 
-pub fn scan_dir(dir_path: &Path, conn: &Connection) {
-    for entry in WalkDir::new(dir_path).into_iter().filter_map(|e| e.ok()) {
+fn scan_dir(app: &tauri::AppHandle, dir_path: &Path, root: &Path, conn: &Connection) {
+    let scope = app.asset_protocol_scope();
+    let entries = WalkDir::new(dir_path)
+        .follow_root_links(false)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| crate::assets::contains(root, entry.path()));
+    for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type().is_file() {
             continue;
         }
 
@@ -23,7 +30,10 @@ pub fn scan_dir(dir_path: &Path, conn: &Connection) {
             continue;
         }
 
-        let path_str = path.to_string_lossy().to_string();
+        let Some(path_str) = path.to_str() else { continue };
+        if scope.allow_file(path).is_err() {
+            continue;
+        }
         let filename = path
             .file_stem()
             .unwrap_or_default()
@@ -55,7 +65,7 @@ pub fn scan_dir(dir_path: &Path, conn: &Connection) {
         let _ = insert_track(
             conn,
             "local_file",
-            &path_str,
+            path_str,
             Some(&title),
             artist.as_deref(),
             album.as_deref(),
@@ -67,9 +77,10 @@ pub fn scan_dir(dir_path: &Path, conn: &Connection) {
 }
 
 #[tauri::command]
-pub fn scan_directory(path: String, state: tauri::State<'_, DbState>) -> Result<(), String> {
+pub fn scan_directory(app: tauri::AppHandle, path: String, state: tauri::State<'_, DbState>) -> Result<(), String> {
     let conn = state.conn.lock().unwrap();
+    let root = crate::assets::music_root(&conn, &path)?;
     let _ = cleanup_deleted_files(&conn);
-    scan_dir(Path::new(&path), &conn);
+    scan_dir(&app, Path::new(&path), &root, &conn);
     Ok(())
 }

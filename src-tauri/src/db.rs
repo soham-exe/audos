@@ -31,6 +31,14 @@ pub fn init_db(app_dir: &std::path::Path) -> Result<Connection> {
         [],
     )?;
 
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS MediaGrants (
+            path TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+            PRIMARY KEY(path, kind)
+        )",
+        [],
+    )?;
+
     // Index for fast path lookups (used by cleanup + playlist resolution)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tracks_path ON Tracks(file_path_or_url)",
@@ -145,6 +153,10 @@ pub fn insert_track_cmd(
     thumbnail: Option<String>,
     yt_id: Option<String>,
 ) -> Result<(), String> {
+    // Local rows are created only by the native scanner and downloader.
+    if source_type != "youtube_stream" {
+        return Err("Local tracks require a selected music folder".into());
+    }
     let conn = state.conn.lock().unwrap();
     insert_track(
         &conn,
@@ -182,8 +194,20 @@ pub fn cleanup_deleted_files(conn: &Connection) -> Result<usize, rusqlite::Error
         .collect();
 
     let mut deleted = 0;
+    let mut grants = conn.prepare("SELECT path FROM MediaGrants WHERE kind = 'music'")?;
+    let roots: Vec<_> = grants.query_map([], |row| row.get::<_, String>(0))?
+        .flatten()
+        .filter_map(|name| crate::assets::music_root(conn, &name).ok().map(|root| (name, root)))
+        .collect();
     for p in paths {
-        if !std::path::Path::new(&p).exists() {
+        let path = std::path::Path::new(&p);
+        let Some(parent) = path.parent() else { continue };
+        if !roots.iter().any(|(name, root)| {
+            parent.starts_with(name.as_str()) && crate::assets::contains(root, parent)
+        }) {
+            continue;
+        }
+        if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             deleted += conn.execute("DELETE FROM Tracks WHERE file_path_or_url = ?1", [&p])?;
         }
     }

@@ -1,4 +1,5 @@
 use crate::yt_bridge::get_yt_dlp_path;
+use tauri::Manager;
 
 /// Sanitize a string to be a valid filename
 fn sanitize_filename(name: &str) -> String {
@@ -40,16 +41,13 @@ fn classify_ytdlp_error(stderr: &str) -> String {
 }
 
 /// Fallback if the user hasn't set a custom download folder in Settings.
-fn get_default_dir() -> Result<std::path::PathBuf, String> {
+pub fn default_path() -> Result<std::path::PathBuf, String> {
     let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe_dir = exe_path
         .parent()
         .ok_or("Could not find executable directory")?;
     
-    let lib_dir = exe_dir.join("downloaded");
-    std::fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
-    
-    Ok(lib_dir)
+    Ok(exe_dir.join("downloaded"))
 }
 
 #[tauri::command]
@@ -59,27 +57,34 @@ pub async fn download_yt_track(
     artist: String,
     thumbnail: String,
     duration: i64,
-    download_dir: Option<String>, // <-- Added this
-    // app_handle: tauri::AppHandle,
+    download_dir: Option<String>,
+    app: tauri::AppHandle,
     state: tauri::State<'_, crate::db::DbState>,
 ) -> Result<String, String> {
-    // 1. Resolve the download directory
-    let lib_dir = if let Some(custom_dir) = download_dir {
-        if !custom_dir.trim().is_empty() {
-            let p = std::path::PathBuf::from(custom_dir.trim());
-            if !p.exists() {
-                std::fs::create_dir_all(&p)
-                    .map_err(|e| format!("Couldn't create download folder: {e}"))?;
-            }
-            p
-        } else {
-            get_default_dir()?
+    let lib_dir = match download_dir.filter(|s| !s.is_empty()) {
+        Some(path) => {
+            crate::assets::music_root(&state.conn.lock().unwrap(), &path)?;
+            std::path::PathBuf::from(path)
         }
-    } else {
-        get_default_dir()?
+        None => {
+            let path = default_path()?;
+            if let Err(e) = std::fs::create_dir(&path) {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(e.to_string());
+                }
+            }
+            path
+        }
     };
+    let root = crate::assets::checked(&lib_dir)?;
+    if !root.is_dir() {
+        return Err("Invalid download folder".into());
+    }
+    // Keep metadata out of the output template and isolate partial files.
+    let staging = tempfile::tempdir_in(&lib_dir).map_err(|e| e.to_string())?;
+    let staged = staging.path().join("track.webm");
 
-    // 4. Create filename from song metadata (artist - title)
+    // Create filename from song metadata (artist - title)
     let sanitized_artist = sanitize_filename(&artist);
     let sanitized_title = sanitize_filename(&title);
     let filename = if !sanitized_artist.is_empty() && sanitized_artist.to_lowercase() != "unknown artist" {
@@ -91,7 +96,7 @@ pub async fn download_yt_track(
     // Handle duplicate filenames by adding a counter
     let mut file_path = lib_dir.join(&filename);
     let mut counter = 1;
-    while file_path.exists() {
+    while std::fs::symlink_metadata(&file_path).is_ok() {
         let base_name = if !sanitized_artist.is_empty() && sanitized_artist.to_lowercase() != "unknown artist" {
             format!("{} - {} ({})", sanitized_artist, sanitized_title, counter)
         } else {
@@ -114,10 +119,12 @@ pub async fn download_yt_track(
     }
 
     let output = cmd
+        .arg("--ignore-config")
+        .arg("--no-playlist")
         .arg("-f")
         .arg("bestaudio")
         .arg("-o")
-        .arg(file_path.to_str().unwrap())
+        .arg(staged.to_str().ok_or("Invalid path encoding")?.replace('%', "%%"))
         .arg(format!("https://www.youtube.com/watch?v={}", yt_id))
         .output()
         .await
@@ -129,7 +136,19 @@ pub async fn download_yt_track(
         return Err(classify_ytdlp_error(&stderr));
     }
 
-    let file_path_str = file_path.to_string_lossy().to_string();
+    if crate::assets::checked(&lib_dir)? != root || !crate::assets::contains(&root, &staged) {
+        return Err("Download folder changed".into());
+    }
+    let mut source = std::fs::File::open(&staged).map_err(|e| e.to_string())?;
+    // create_new rejects an existing destination, including a dangling link.
+    let mut dest = std::fs::File::create_new(&file_path).map_err(|e| e.to_string())?;
+    std::io::copy(&mut source, &mut dest).map_err(|e| e.to_string())?;
+    drop(dest);
+    if !crate::assets::contains(&root, &file_path) {
+        return Err("Invalid download destination".into());
+    }
+    app.asset_protocol_scope().allow_file(&file_path).map_err(|e| e.to_string())?;
+    let file_path_str = file_path.to_str().ok_or("Invalid path encoding")?.to_owned();
 
     let conn = state.conn.lock().unwrap();
 

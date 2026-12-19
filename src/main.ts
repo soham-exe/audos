@@ -1,6 +1,6 @@
 import './styles.css';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
-import { open, confirm as tauriConfirm, message as tauriMessage } from '@tauri-apps/plugin-dialog';
+import { confirm as tauriConfirm, message as tauriMessage } from '@tauri-apps/plugin-dialog';
 import { check } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 
@@ -1058,6 +1058,9 @@ function renderSidebarPlaylist() {
             );
             if (!confirmed) return;
 
+            if (!pl.folderPath.startsWith('VIRTUAL_') && !pl.folderPath.startsWith('CUSTOM_')) {
+                await invoke('forget_media', { folder: pl.folderPath });
+            }
             playlists.splice(idx, 1);
             savePlaylists();
 
@@ -3788,7 +3791,7 @@ const addFolderBtnEl = document.getElementById('add-folder-btn') as HTMLButtonEl
 if (addFolderBtnEl) {
     addFolderBtnEl.addEventListener('click', async () => {
         try {
-            const selected = await open({ directory: true, multiple: false }) as string | null;
+            const selected = await invoke<string | null>('pick_media', { kind: 'music' });
             if (!selected) return;
 
             const folderName = selected.replace(/\\/g, '/').split('/').filter(Boolean).pop() || selected;
@@ -3839,7 +3842,7 @@ if (refreshLibBtn) {
             console.error('Cleanup failed:', e);
         }
 
-        const physicalPlaylists = playlists.filter(p => p.folderPath && !p.folderPath.startsWith('VIRTUAL_'));
+        const physicalPlaylists = playlists.filter(p => p.folderPath && !p.folderPath.startsWith('VIRTUAL_') && !p.folderPath.startsWith('CUSTOM_'));
         for (const pl of physicalPlaylists) {
             try {
                 await invoke('scan_directory', { path: pl.folderPath });
@@ -4717,11 +4720,7 @@ profileBtn?.addEventListener('contextmenu', (e) => {
 
     menu.appendChild(makeRow('Change Picture', async () => {
         try {
-            const selected = await open({
-                title: 'Select Profile Picture',
-                multiple: false,
-                filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }]
-            });
+            const selected = await invoke<string | null>('pick_media', { kind: 'picture' });
             if (selected && typeof selected === 'string') {
                 localStorage.setItem('profile_picture_path', selected);
                 if (profileBtn) {
@@ -4735,18 +4734,7 @@ profileBtn?.addEventListener('contextmenu', (e) => {
 
     menu.appendChild(makeRow('Change Background', async () => {
         try {
-            const selected = await open({
-                title: 'Select Background Image or Video',
-                multiple: false,
-                filters: [
-                    { name: 'Images & Videos',
-                    extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'mp4', 'webm', 'mov', 'm4v', 'ogv'] },
-                    { name: 'Images',
-                    extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] },
-                    { name: 'Videos',
-                    extensions: ['mp4', 'webm', 'mov', 'm4v', 'ogv'] }
-                ]
-            });
+            const selected = await invoke<string | null>('pick_media', { kind: 'background' });
             if (selected && typeof selected === 'string') {
                 localStorage.setItem('app_background_path', selected);
                 loadAppBackground();
@@ -4754,7 +4742,8 @@ profileBtn?.addEventListener('contextmenu', (e) => {
         } catch (err) { console.error('Background error:', err); }
     }));
 
-    menu.appendChild(makeRow('Reset to Defaults', () => {
+    menu.appendChild(makeRow('Reset to Defaults', async () => {
+        await invoke('forget_media', { folder: null });
         localStorage.removeItem('profile_picture_path');
         localStorage.removeItem('app_background_path');
         if (profileBtn) {
@@ -5054,12 +5043,16 @@ window.addEventListener('DOMContentLoaded', () => {
     await waitForYtDlp();
     await deduplicateDownloads();
     // Now do the background work — splash is already gone
-    const physicalPlaylists = playlists.filter(p => p.folderPath && !p.folderPath.startsWith('VIRTUAL_'));
+    const physicalPlaylists = playlists.filter(p => p.folderPath && !p.folderPath.startsWith('VIRTUAL_') && !p.folderPath.startsWith('CUSTOM_'));
     for (const pl of physicalPlaylists) {
         try {
             await invoke('scan_directory', { path: pl.folderPath });
         } catch (e) {
-            console.error("Startup scan failed:", pl.folderPath);
+            if (String(e).includes('Select the music folder again')) {
+                showToast('Use Add Folder to reauthorize existing music folders.', 'info', 6000);
+            } else {
+                console.error("Startup scan failed:", pl.folderPath);
+            }
         }
     }
     // Push the saved region to the Rust backend so queries are region-aware

@@ -1,3 +1,4 @@
+mod assets;
 mod db;
 mod download;
 mod proxy;
@@ -74,6 +75,7 @@ pub fn run() {
             let app_dir = app.path().app_data_dir().expect("no app data dir");
             let conn = db::init_db(&app_dir).expect("db init failed");
 
+            assets::restore(app.handle(), &conn)?;
             app.manage(db::DbState { conn: Mutex::new(conn) });
             app.manage(ProxyState { port: Mutex::new(None) });
             app.manage(SetupState { yt_dlp_ready: Mutex::new(false) });
@@ -116,6 +118,8 @@ pub fn run() {
             db::delete_track_cmd,
             db::cleanup_deleted_files_cmd,
             db::get_downloaded_path,
+            assets::pick_media,
+            assets::forget_media,
             scanner::scan_directory,
             yt_bridge::search_youtube,
             download::download_yt_track,
