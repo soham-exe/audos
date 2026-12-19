@@ -2,53 +2,88 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
-  release:
-    permissions:
-      contents: write
+  build:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 20
-          cache: 'npm'
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-msvc
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
+      - name: Build unsigned NSIS installer
+        run: npm run tauri -- build --no-sign -- --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          workspaces: './src-tauri -> target'
+          name: unsigned-nsis
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Install frontend deps
-        run: npm ci
-
-      - name: Build and release
-        uses: tauri-apps/tauri-action@v0
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-nsis
+          path: installer
+          digest-mismatch: error
+      - name: Check tagged version and installer
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag and updater version must match' }
+          $files = @(Get-ChildItem installer -File -Filter '*-setup.exe')
+          if ($files.Count -ne 1) { throw 'Expected exactly one installer' }
+          Copy-Item -LiteralPath $files[0].FullName -Destination Audos_x64-setup.exe
+      - name: Sign updater artifact
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          AUDOS_SECRET: ${{ secrets.AUDOS_SECRET }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'Audos ${{ github.ref_name }}'
-          releaseBody: |
-            See the assets below to download and install.
-
-            ## Installers
-            - **Audos_x64-setup.exe** — recommended for most users
-            - **Audos_x64_en-US.msi** — alternative MSI installer
-          releaseDraft: true
-          prerelease: false
+        run: node node_modules/@tauri-apps/cli/tauri.js signer sign Audos_x64-setup.exe
+      - name: Prepare draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $file = 'Audos_x64-setup.exe'
+          $signature = (Get-Content "$file.sig" -Raw -ErrorAction Stop).Trim()
+          if (!$signature) { throw 'Missing updater signature' }
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/$tag/$file"
+          @{
+            version = $tag.Substring(1)
+            pub_date = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            platforms = @{ 'windows-x86_64' = @{ signature = $signature; url = $url } }
+          } | ConvertTo-Json -Depth 4 | Set-Content latest.json -Encoding utf8NoBOM
+          $notes = "Windows x64 NSIS installer. Source $env:GITHUB_SHA. SHA256 $hash."
+          gh release create $tag --verify-tag --draft --title "Audos $tag" --notes $notes $file "$file.sig" latest.json
