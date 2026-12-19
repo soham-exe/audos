@@ -37,13 +37,13 @@ pub fn set_yt_dlp_path(path: std::path::PathBuf) {
     let _ = YT_DLP_PATH.set(path);
 }
 
-/// Keep the verified file open for the lifetime of the child.
 pub async fn verified_command() -> Result<(tokio::process::Command, std::fs::File), String> {
-    throttle_ytdlp().await;
     let path = YT_DLP_PATH.get().ok_or("yt-dlp is not ready")?;
+    throttle_ytdlp().await;
     let guard = tokio::task::spawn_blocking(move || crate::yt_setup::verified_file(path))
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     let mut command = tokio::process::Command::new(path);
     command.args(["--ignore-config", "--no-plugin-dirs"]);
     Ok((command, guard))
